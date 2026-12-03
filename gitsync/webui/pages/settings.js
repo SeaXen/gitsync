@@ -53,7 +53,8 @@
         '<button class="btn sm" id="n-clear-ntfy" title="Remove the stored ntfy topic">Clear ntfy</button>' +
         '<button class="btn sm" id="n-clear-webhook" title="Remove the stored webhook URL">Clear webhook</button>' +
         '<button class="btn sm" id="n-clear-smtp" title="Remove the stored mail settings">Clear email</button>' +
-        '<button class="btn" id="notify-test">Send Test</button></div></div>' +
+        '<button class="btn" id="notify-test">Send Test</button>' +
+        '<button class="btn primary" id="notify-save">Save</button></div></div>' +
         '<div class="muted mt" id="n-state">—</div>' +
         '<div class="form-grid mt">' +
         f("Notify on", G.select("n-on", "", ["failure", "success", "always", "never"]),
@@ -99,6 +100,7 @@
         '<div class="u-hint" id="import-out"></div></section>';
 
     document.getElementById("save-settings").addEventListener("click", function () { G.busy(this, saveSettings); });
+    document.getElementById("notify-save").addEventListener("click", function () { G.busy(this, saveSettings); });
     document.getElementById("install-sched").addEventListener("click", function () { G.busy(this, installSched); });
     document.getElementById("notify-test").addEventListener("click", notifyTest);
     document.getElementById("n-clear-discord").addEventListener("click", function () { G.busy(this, function () { return clearNotify(["discord"]); }); });
@@ -138,20 +140,23 @@
       var btn = this, out = document.getElementById("import-out");
       var text = document.getElementById("import-config").value;
       if (!text.trim()) { G.toast("paste a config export first", "warn"); return; }
+      var replacing = document.getElementById("import-replace").checked;
       G.modalConfirm({
-        title: "Import config",
-        message: "This merges the pasted config into this installation. " +
-          "Credentials already stored here are kept, and your current config " +
-          "is backed up first. Continue?",
-        confirmText: "Import",
-        danger: false
+        title: replacing ? "Replace entire config?" : "Import config",
+        message: replacing
+          ? "This replaces the entire config with the pasted export. Existing platforms and routes not in the paste will be removed. Credentials already stored here are kept when matched, and your current config is backed up first. Continue?"
+          : "This merges the pasted config into this installation. " +
+            "Credentials already stored here are kept, and your current config " +
+            "is backed up first. Continue?",
+        confirmText: replacing ? "Replace config" : "Import",
+        danger: replacing
       }).then(function (ok) {
         if (!ok) return;
         out.textContent = "importing…";
         G.busy(btn, function () {
           return G.api("POST", "/api/config/import", {
             config: text,
-            replace: document.getElementById("import-replace").checked
+            replace: replacing
           }).then(function (r) {
             var s = r.summary || {};
             var bits = ["imported " + (s.platforms || 0) + " platform(s), " +
@@ -179,6 +184,14 @@
     document.getElementById("wh-install").addEventListener("click", function () { wh("install"); });
     document.getElementById("wh-stop").addEventListener("click", function () { wh("stop"); });
 
+    window.addEventListener("beforeunload", function (e) {
+      var dirty = document.getElementById("settings-dirty");
+      if (dirty && !dirty.classList.contains("hide")) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+
     load();
     loadWebhooks();
     loadScopes();
@@ -192,7 +205,7 @@
   function when(ts) {
     if (!ts) return "—";
     try {
-      return new Date(Number(ts) * 1000).toLocaleString();
+      return G.formatDate(new Date(Number(ts) * 1000).toISOString());
     } catch (e) { return "—"; }
   }
 
@@ -229,7 +242,7 @@
           G.esc(s.ip || "unknown ip") + "</span></span>" +
           '<span class="muted u-fs12" title="signed in ' +
           G.esc(when(s.created)) + '">' +
-          (age === null ? "—" : G.esc(G.ago(age)) + " ago") + "</span></div>";
+          (age === null ? "—" : G.esc(G.ago(age))) + "</span></div>";
       }).join("");
     }).catch(function (e) {
       host.innerHTML = G.errorBox(e);
@@ -285,6 +298,7 @@
       document.getElementById("sched-status").textContent = S.scheduler || "—";
       document.getElementById("n-on").value = (S.notify && S.notify.on) || "failure";
       var N = S.notify || {};
+      document.getElementById("n-tgchat").value = N.telegram_chat_id || "";
       document.getElementById("n-ntfy").value = "";
       document.getElementById("n-ntfytoken").value = "";
       document.getElementById("n-webhook").value = "";
@@ -338,6 +352,12 @@
         formEl.addEventListener("change", setDirty);
         formEl.addEventListener("input", setDirty);
       }
+      var notifyEl = document.getElementById("notify-card");
+      if (notifyEl && !notifyEl.dataset.wired) {
+        notifyEl.dataset.wired = "1";
+        notifyEl.addEventListener("change", setDirty);
+        notifyEl.addEventListener("input", setDirty);
+      }
     }).catch(function (e) {
       document.getElementById("settings-form").innerHTML = G.errorBox(e);
     });
@@ -382,6 +402,9 @@
     var tv = document.getElementById("n-tgtoken").value.trim();
     var cv = document.getElementById("n-tgchat").value.trim();
     if (tv) { body.telegram_token = tv; body.telegram_chat_id = cv; }
+    else if (S.notify && S.notify.telegram_set && cv !== (S.notify.telegram_chat_id || "")) {
+      body.telegram_chat_id = cv;
+    }
     var nv = document.getElementById("n-ntfy").value.trim();
     if (nv) body.ntfy_url = nv;
     var ntv = document.getElementById("n-ntfytoken").value.trim();
@@ -411,6 +434,7 @@
       document.getElementById("n-webhook").value = "";
       document.getElementById("n-smtppass").value = "";
       G.refreshStatus();
+      load();
     }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
   }
 

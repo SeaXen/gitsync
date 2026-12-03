@@ -79,6 +79,17 @@
     document.getElementById("add-btn").addEventListener("click", function () {
       state.showAdd = !state.showAdd; renderAdd();
     });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") return;
+      document.querySelectorAll("details.more-menu[open]").forEach(function (d) {
+        var wasInside = d.contains(document.activeElement);
+        d.open = false;
+        if (wasInside) {
+          var sum = d.querySelector("summary");
+          if (sum) sum.focus();
+        }
+      });
+    });
     loadPlatforms();
     loadRoutes();
   }
@@ -111,7 +122,11 @@
     }
     host.innerHTML = state.routes.map(routeCard).join("");
     host.querySelectorAll("button[data-a]").forEach(function (b) {
-      b.addEventListener("click", function () { routeAct(b.dataset.a, b.dataset.n, b); });
+      b.addEventListener("click", function () {
+        var det = b.closest("details");
+        if (det) det.open = false;
+        routeAct(b.dataset.a, b.dataset.n, b);
+      });
     });
   }
 
@@ -298,13 +313,22 @@
       '<div class="field"><label>Targets</label>' + tchecks + "</div>" +
       G.field("Workers", G.select("a-workers", "inherit", ["inherit", "1", "2", "4", "8"])) +
       G.field("Mirror mode", G.select("a-mode", "inherit", ["inherit", "full", "safe"])) +
-      G.field("Conflicts", G.select("a-conflict", "inherit", ["inherit", "newest", "skip"])) +
+      '<div id="a-conflict-wrap" class="hide">' +
+        G.field("Conflicts", G.select("a-conflict", "inherit", ["inherit", "newest", "skip"])) +
+      "</div>" +
       G.field("Schedule", G.select("a-sched", "inherit", SCHED));
     host.innerHTML =
       '<section class="card mb"><div class="bar"><span class="route-title">Add Route</span>' +
       '<div class="actions"><button class="btn" id="a-cancel">Cancel</button>' +
       '<button class="btn primary" id="a-save">Add Route</button></div></div>' +
       '<div class="form-grid mt">' + f + "</div></section>";
+    var dirSel = document.getElementById("a-dir");
+    var conflictWrap = document.getElementById("a-conflict-wrap");
+    function syncConflict() {
+      if (conflictWrap && dirSel) conflictWrap.classList.toggle("hide", dirSel.value !== "mesh");
+    }
+    if (dirSel) dirSel.addEventListener("change", syncConflict);
+    syncConflict();
     document.getElementById("a-cancel").addEventListener("click", function () {
       state.showAdd = false; host.innerHTML = "";
       document.getElementById("add-btn").focus();
@@ -331,7 +355,7 @@
       mesh_conflict: document.getElementById("a-conflict").value,
       schedule: document.getElementById("a-sched").value
     };
-    G.api("POST", "/api/routes", body).then(function () {
+    return G.api("POST", "/api/routes", body).then(function () {
       G.toast("route added: " + name, "ok");
       state.showAdd = false;
       document.getElementById("add-host").innerHTML = "";
@@ -355,9 +379,13 @@
       (dry ? "Dry run" : "Running") + ": " + G.esc(name) + "</span>" +
       '<span class="muted mono" id="live-pct"></span></div>' +
       '<div class="progress mt"><span id="live-fill" class="u-w0"></span></div>' +
-      '<div class="viewer mt" id="live-lines" role="log" aria-live="polite">running…</div></section>';
+      '<div class="viewer mt" id="live-lines" role="log" aria-live="polite" tabindex="0" aria-label="Route sync output">running…</div></section>';
     var lines = document.getElementById("live-lines");
     lines.textContent = "running…";
+    var cleared = false;
+    function clearWait() {
+      if (!cleared) { cleared = true; lines.textContent = ""; }
+    }
     G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(jobId), {
       onProgress: function (p) {
         if (p.total) {
@@ -367,11 +395,13 @@
         }
       },
       onLine: function (line, cls) {
+        clearWait();
         var div = document.createElement("div");
         div.className = cls; div.textContent = line;
         lines.appendChild(div); lines.scrollTop = lines.scrollHeight;
       },
       onDone: function (d) {
+        clearWait();
         G.toast(name + (d.exit === 0 ? " finished" : " finished (exit " + d.exit + ")"),
           d.exit === 0 ? "ok" : "bad");
         loadRoutes();

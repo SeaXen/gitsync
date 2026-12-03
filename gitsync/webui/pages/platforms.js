@@ -70,14 +70,14 @@
         "<td>" + G.tokenStateBadge(r.token_state) + rateHtml + "</td>" +
         "<td class='mono muted'>" + (r.repo_count === null ? "—" : r.repo_count) + "</td>" +
         "<td class='mono muted nowrap'>" + G.esc(extra) + "</td>" +
-        "<td class='actions nowrap'>" +
+        "<td><div class='actions-nowrap'>" +
           (r.type === "github" ? "<button class='btn sm' data-act='gh-login' data-n='" + G.esc(r.name) + "'>Browser Login</button>" : "") +
           "<button class='btn sm' data-act='test' data-n='" + G.esc(r.name) + "' aria-label='Test " + G.esc(r.name) + "'>Test</button>" +
           "<button class='btn sm' data-act='edit' data-n='" + G.esc(r.name) + "' aria-label='Edit " + G.esc(r.name) + "'>Edit</button>" +
           "<button class='btn sm' data-act='toggle' data-n='" + G.esc(r.name) + "' aria-label='" + (r.enabled ? "Disable " : "Enable ") + G.esc(r.name) + "'>" +
             (r.enabled ? "Disable" : "Enable") + "</button>" +
           "<button class='btn sm danger' data-act='del' data-n='" + G.esc(r.name) + "' aria-label='Delete " + G.esc(r.name) + "'>Delete</button>" +
-        "</td></tr>";
+        "</div></td></tr>";
     }).join("");
     host.innerHTML =
       '<div class="u-scrollx"><table aria-label="Configured platforms"><thead><tr><th>Name</th><th>Type</th>' +
@@ -337,7 +337,7 @@
           .then(function (res) {
             if (closed) return;
             if (res.status === "ok") {
-              host.innerHTML = "";
+              dismiss();
               G.toast("Connected to GitHub as @" + res.user + "!", "ok");
               load();
             } else if (res.status === "pending") {

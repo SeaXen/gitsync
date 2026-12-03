@@ -22,7 +22,7 @@
           '<button class="btn primary" id="s-copy">Copy Stars</button>' +
         "</div></div>" +
         '<div id="s-targets" class="mt"></div>' +
-        '<div class="viewer mt hide" id="s-out" role="log" aria-live="polite"></div>' +
+        '<div class="viewer mt hide" id="s-out" role="log" aria-live="polite" tabindex="0" aria-label="Star copy output"></div>' +
       "</section>";
 
     G.api("GET", "/api/platforms?probe=0").then(function (d) {
@@ -67,7 +67,7 @@
       state.stars = [];
       host0.innerHTML = G.emptyState("Pick a platform",
         "choose an account above to read its stars", "stars");
-      renderStars();
+      document.getElementById("s-copycard").classList.add("hide");
       return;
     }
     host0.innerHTML = G.loading("reading stars…");

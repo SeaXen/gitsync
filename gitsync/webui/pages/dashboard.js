@@ -84,7 +84,7 @@
 
       '<div class="stack mt">' +
       '<div><b>1. Sites</b> ' + (ready
-        ? '<span class="chip ok">' + names.join(" + ") + "</span>"
+        ? '<span class="chip ok">' + names.map(G.esc).join(" + ") + "</span>"
         : '<span class="muted">— add at least two (a source and a target)</span>') + "</div>" +
       (ready ? "" :
         '<div class="form-grid mt">' +
@@ -122,7 +122,7 @@
         '<div class="actions mt"><button class="btn" id="wiz-preview" type="button">Preview</button>' +
         '<button class="btn primary" id="wiz-sync" type="button">Run first sync</button></div>'
         : '<div class="muted u-fs125">Preview unlocks once the route exists.</div>') +
-      '<div class="viewer mt hide" id="wiz-log" role="log" aria-live="polite"></div>' +
+      '<div class="viewer mt hide" id="wiz-log" role="log" aria-live="polite" tabindex="0" aria-label="Wizard output"></div>' +
       "</div></section>";
     host.innerHTML = html;
 
@@ -242,17 +242,23 @@
     return G.api("POST", "/api/sync", { dry_run: !!dry, route: WIZ.routes[0].name })
       .then(function (r) {
         if (log) {
-          log.innerHTML = '<div class="muted"><span class="spinner"></span>' +
+          log.innerHTML = '<div class="muted" id="wiz-log-spin"><span class="spinner"></span>' +
             (dry ? "previewing…" : "syncing…") + "</div>";
+        }
+        function clearWizSpin() {
+          var sp = document.getElementById("wiz-log-spin");
+          if (sp) sp.remove();
         }
         G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(r.job_id), {
           onLine: function (line, cls) {
             if (!log) return;
+            clearWizSpin();
             var div = document.createElement("div");
             div.className = cls; div.textContent = line;
             log.appendChild(div); log.scrollTop = log.scrollHeight;
           },
           onDone: function (d) {
+            clearWizSpin();
             G.toast((dry ? "preview" : "first sync") +
               (d.exit === 0 ? " finished" : " finished with errors"),
               d.exit === 0 ? "ok" : "bad");
@@ -297,6 +303,7 @@
   }
 
   var lastStatus = null;
+  var lastSettings = null;
 
   function staleBanner(st, s) {
     var host = document.getElementById("stale-banner");
@@ -369,6 +376,7 @@
       sub.textContent = "Timer: " + s.schedule + ", next run " +
         (s.next_run || "—") + " · scheduler: " + s.scheduler;
     }
+    if (lastSettings) fillSettings(lastSettings);
   }
 
   function cleanPlatError(err) {
@@ -419,29 +427,33 @@
         G.esc(r.name) + '</span><span class="mono muted">' + right + "</span>" +
         // "which repos?" — expandable list, fetched once per platform
         (r.ok && r.enabled
-          ? ' <button class="linkbtn muted u-fs12" data-repos="' + G.esc(r.name) +
-            '" title="Show the repositories on this site">repos ▾</button>'
-          : "") + "</span></div>" +
+          ? ' <button type="button" class="linkbtn muted u-fs12" data-repos="' + G.esc(r.name) +
+            '" aria-expanded="false" title="Show the repositories on this site">repos ▾</button>'
+          : "") + "</div>" +
         '<div class="repo-list" data-repolist="' + G.esc(r.name) + '" hidden></div>';
     }).join("");
     host.querySelectorAll("[data-repos]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var name = btn.getAttribute("data-repos");
-        var list = host.querySelector('[data-repolist="' + name + '"]');
+        var row = btn.closest(".row");
+        var list = row ? row.nextElementSibling : null;
         if (!list) return;
         if (!list.hidden) {          // collapse
           list.hidden = true;
           btn.textContent = "repos ▾";
+          btn.setAttribute("aria-expanded", "false");
           return;
         }
         if (list.dataset.loaded) {
           list.hidden = false;
           btn.textContent = "repos ▴";
+          btn.setAttribute("aria-expanded", "true");
           return;
         }
         list.textContent = "loading…";
         list.hidden = false;
         btn.textContent = "repos ▴";
+        btn.setAttribute("aria-expanded", "true");
         G.api("GET", "/api/repos?platform=" + encodeURIComponent(name))
           .then(function (d) {
             var repos = (d.repos || []).slice().sort(function (a, b) {
@@ -479,15 +491,14 @@
   // "what is it doing right now?" — mode, schedule, next run and the rest of
   // the effective settings, on the dashboard instead of buried in Settings
   function fillSettings(d) {
+    lastSettings = d;
     var host = document.getElementById("settings-body");
     if (!host) return;
     if (d.error) { host.innerHTML = G.errorBox(d.error); return; }
     var st = d.settings || {};
     var s = lastStatus || {};
     var notify = st.notify || {};
-    var channels = [];
-    if (notify.discord_set) channels.push("Discord");
-    if (notify.telegram_set) channels.push("Telegram");
+    var channels = notify.channels || [];
     var sched = (st.schedules || {})[st.schedule] || st.schedule || "—";
     var row = function (k, v) {
       return "<dt>" + G.esc(k) + '</dt><dd class="mono">' + v + "</dd>";

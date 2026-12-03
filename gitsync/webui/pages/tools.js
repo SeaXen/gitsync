@@ -3,13 +3,13 @@
 (function () {
   var G = window.Gitsync;
 
-  function toolCard(id, title, desc, fieldsHtml, runLabel) {
+  function toolCard(id, title, desc, fieldsHtml, runLabel, btnClass) {
     return '<section class="card"><div class="bar"><div>' +
       '<span class="route-title">' + G.esc(title) + "</span>" +
       '<div class="muted sub">' + G.esc(desc) + "</div></div>" +
-      '<div class="actions"><button class="btn primary" data-run="' + id + '">' +
+      '<div class="actions"><button class="btn' + (btnClass ? " " + btnClass : "") + '" data-run="' + id + '">' +
       G.esc(runLabel || "Run") + "</button></div></div>" +
-      (fieldsHtml ? '<div class="form-grid mt" data-fields="' + id + '">' + fieldsHtml + "</div>" : "") +
+      (fieldsHtml ? '<div class="tools-fields mt" data-fields="' + id + '">' + fieldsHtml + "</div>" : "") +
       "</section>";
   }
   function f(label, inner, hint) { return G.field(label, inner, hint); }
@@ -46,12 +46,12 @@
         f("From", '<input type="text" id="mirror-from" name="mirror_from" placeholder="route source…">') +
         f("To", '<input type="text" id="mirror-to" name="mirror_to" placeholder="all targets…">')) +
       toolCard("update", "Update gitsync", "Pull the newest release and reinstall. The web UI keeps running the old code until it is restarted.", "") +
-      toolCard("uninstall", "Uninstall", "Remove the scheduler and the command. Config and mirrors are kept.", "", "Uninstall…") +
+      toolCard("uninstall", "Uninstall", "Remove the scheduler and the command. Config and mirrors are kept.", "", "Uninstall…", "danger") +
       "</div>" +
       '<section class="card hide" id="tool-out-card">' +
         '<div class="bar"><span class="route-title" id="tool-out-title">Output</span>' +
         '<span class="muted mono" id="tool-out-status"></span></div>' +
-        '<div class="viewer mt" id="tool-out" role="log" aria-live="polite"></div>' +
+        '<div class="viewer mt" id="tool-out" role="log" aria-live="polite" tabindex="0" aria-label="Tool output"></div>' +
       "</section>";
 
     main.querySelectorAll("button[data-run]").forEach(function (b) {
@@ -177,21 +177,28 @@
     document.getElementById("tool-out-title").textContent = label;
     var lines = document.getElementById("tool-out");
     var status = document.getElementById("tool-out-status");
-    lines.innerHTML = '<div class="muted"><span class="spinner"></span>running…</div>';
+    lines.innerHTML = '<div class="muted" id="tool-out-spin"><span class="spinner"></span>running…</div>';
     status.textContent = "running…";
+    function clearSpin() {
+      var sp = document.getElementById("tool-out-spin");
+      if (sp) sp.remove();
+    }
     G.watchJob("/api/jobs/" + encodeURIComponent(jobId) + "/stream", {
       onLine: function (line, cls) {
+        clearSpin();
         var div = document.createElement("div");
         div.className = cls; div.textContent = line;
         lines.appendChild(div); lines.scrollTop = lines.scrollHeight;
       },
       onDone: function (d) {
+        clearSpin();
         status.textContent = "done · exit " + d.exit + " · " + d.elapsed + "s";
         G.toast(label + (d.exit === 0 ? " finished" : " finished (exit " + d.exit + ")"),
           d.exit === 0 ? "ok" : "bad");
         if (done) done(d);
       },
       onLost: function () {
+        clearSpin();
         status.textContent = "connection lost";
       }
     });

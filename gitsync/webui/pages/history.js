@@ -65,7 +65,7 @@
             ? "SKIPPED (no route was due)" : (r.dry_run ? "DRY RUN" :
               (bad ? (r.failed ? "FAILED" : "PARTIAL") : "SUCCESS"));
           var detail = "Status: " + status + "\n" +
-            "Finished: " + r.finished_at + "\n" +
+            "Finished: " + G.formatDate(r.finished_at) + "\n" +
             (r.dry_run
               ? "Would change: " + ((r.would_change === null || r.would_change === undefined)
                   ? (r.ok || 0) : r.would_change) + " of " + (r.repos || 0) + " repos (nothing was changed)\n"
@@ -85,7 +85,7 @@
             title: "Run Execution Report",
             message: detail,
             confirmText: "Close",
-            cancelText: "Dismiss"
+            cancelText: null
           });
         });
       });

@@ -56,6 +56,7 @@
       }).join("");
       var first = enabled[0];
       state.platform = first ? first.name : "";
+      document.getElementById("r-plat").value = state.platform;
       var to = document.getElementById("r-to");
       to.innerHTML = '<option value="">all targets</option>' + enabled.map(function (p) {
         return '<option value="' + G.esc(p.name) + '">' + G.esc(p.name) + "</option>";
@@ -107,18 +108,19 @@
   }
 
   // ---- repo × site matrix (drift) ----
-  function runCompare(btn) {
+  function runCompare(btn, opts) {
+    opts = opts || {};
     var card = document.getElementById("r-cmp");
     var body = document.getElementById("r-cmp-body");
     card.classList.remove("hide");
     var had = !!state.cmp;
     if (!had) {
       body.innerHTML = G.loading("comparing HEADs across every site…") +
-        '<div class="viewer mt" id="r-cmp-lines" role="log" aria-live="polite"></div>';
+        '<div class="viewer mt" id="r-cmp-lines" role="log" aria-live="polite" tabindex="0" aria-label="Comparison output"></div>';
     }
     var lines = document.getElementById("r-cmp-lines");
     if (lines) lines.textContent = had ? "re-checking…" : "starting…";
-    if (!had) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (!had && !opts.silent) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
     var req = { kind: "compare" };
     if (state.cmpRoute) req.route = state.cmpRoute;
     G.busy(btn, function () {
@@ -202,9 +204,9 @@
         renderMatrix();
       }
       if (!d.cached || d.age_sec > 120 || !state.cmpMap[state.cmpRoute]) {
-        runCompare(null);
+        runCompare(null, { silent: true });
       }
-    }).catch(function () { runCompare(null); });
+    }).catch(function () { runCompare(null, { silent: true }); });
   }
 
   function cell(sha, src, err) {
@@ -310,7 +312,7 @@
         G.esc(t) + '">select all</button>' +
         '<button class="linkbtn u-fs12" data-pick="none" data-target="' +
         G.esc(t) + '">none</button></div>' +
-        '<div class="u-col6 mt4">' + extra[t].map(function (n) {
+        '<div class="u-col6 u-mt4">' + extra[t].map(function (n) {
           return '<label class="check"><input type="checkbox" name="r-pick" ' +
             'data-target="' + G.esc(t) + '" value="' + G.esc(n) + '"> ' +
             G.esc(n) + "</label>";
@@ -403,7 +405,7 @@
             '<section class="card"><div class="bar"><span class="route-title">' +
             "Deleting " + n + " repo(s) from " + G.esc(d.route) + "</span>" +
             '<span class="muted mono" id="rp-state">running…</span></div>' +
-            '<div class="viewer mt" id="rp-lines" role="log" aria-live="polite"></div></section>';
+            '<div class="viewer mt" id="rp-lines" role="log" aria-live="polite" tabindex="0" aria-label="Prune output"></div></section>';
           var lines = document.getElementById("rp-lines");
           host.scrollIntoView({ behavior: "smooth", block: "nearest" });
           G.watchJob("/api/jobs/" + encodeURIComponent(r.job_id) + "/stream", {
@@ -436,7 +438,7 @@
       state.repos = [];
       host0.innerHTML = G.emptyState("Pick a platform",
         "choose an account above to list its repos", "repos");
-      renderList(); updateActions();
+      updateActions();
       return;
     }
     host0.innerHTML = G.loading("listing repos…");
@@ -531,6 +533,10 @@
       '<div class="viewer mt" id="rl-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log lines"></div></section>';
     var lines = document.getElementById("rl-lines");
     lines.textContent = "running…";
+    var cleared = false;
+    function clearWait() {
+      if (!cleared) { cleared = true; lines.textContent = ""; }
+    }
     G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(jobId), {
       onProgress: function (p) {
         if (p.total) {
@@ -540,11 +546,13 @@
         }
       },
       onLine: function (line, cls) {
+        clearWait();
         var div = document.createElement("div");
         div.className = cls; div.textContent = line;
         lines.appendChild(div); lines.scrollTop = lines.scrollHeight;
       },
       onDone: function (d) {
+        clearWait();
         G.toast("sync " + (d.exit === 0 ? "finished" : "exit " + d.exit),
           d.exit === 0 ? "ok" : "bad");
       }
