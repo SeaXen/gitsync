@@ -716,6 +716,7 @@ def _public_settings(cfg):
         "discord_set": bool(notify.get("discord_webhook")),
         "telegram_set": bool(notify.get("telegram_token")
                              and notify.get("telegram_chat_id")),
+        "telegram_chat_id": notify.get("telegram_chat_id", ""),
         "ntfy_set": bool(notify.get("ntfy_url")),
         "webhook_set": bool(notify.get("webhook_url")),
         "smtp_set": bool(notify.get("smtp_host") and notify.get("smtp_to")),
@@ -1692,7 +1693,7 @@ def h_pause(handler):
 
     payload, code = _locked(do)
     if code == 200:
-        _audit("web: sync %s globally" % ("paused" if payload["paused"] else "resumed"))
+        _audit("sync %s globally" % ("paused" if payload["paused"] else "resumed"))
     handler._json(payload, code)
 
 
@@ -2434,11 +2435,22 @@ def h_settings_put(handler):
             notify["discord_webhook"] = url
         if (b.get("telegram_token") or "").strip():
             tok = b["telegram_token"].strip()
-            chat = (b.get("telegram_chat_id") or "").strip()
+            if "telegram_chat_id" in b and b["telegram_chat_id"] is not None:
+                chat = str(b["telegram_chat_id"]).strip()
+            else:
+                chat = (notify.get("telegram_chat_id") or "").strip()
             if not chat:
                 raise _Http(400, "telegram needs a chat id too")
             notify["telegram_token"] = tok
             notify["telegram_chat_id"] = chat
+        elif "telegram_chat_id" in b and b["telegram_chat_id"] is not None:
+            chat = str(b["telegram_chat_id"]).strip()
+            if notify.get("telegram_token"):
+                if not chat:
+                    raise _Http(400, "telegram needs a chat id too")
+                notify["telegram_chat_id"] = chat
+            elif chat:
+                raise _Http(400, "telegram needs a bot token too")
         if (b.get("ntfy_url") or "").strip():
             url = b["ntfy_url"].strip()
             if not NT.http_url_ok(url):

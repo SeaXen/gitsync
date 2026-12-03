@@ -3591,6 +3591,73 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("color-scheme:dark", body)
 
+    def test_pause_audit_no_duplicate_prefix(self):
+        code, body, _ = self._req("POST", "/api/pause", {"paused": True},
+                                  headers=self._auth())
+        self.assertEqual(code, 200, body)
+        with open(C.log_file(), "r", encoding="utf-8") as f:
+            log_text = f.read()
+        self.assertIn("web: sync paused globally", log_text)
+        self.assertNotIn("web: web:", log_text)
+
+    def test_settings_telegram_chat_id_roundtrip_and_update(self):
+        cfg = C.load_config()
+        cfg.setdefault("settings", {})["notify"] = {
+            "telegram_token": "123:abc",
+            "telegram_chat_id": "111",
+            "on": "failure",
+        }
+        C.save_config(cfg)
+        code, body, _ = self._req("GET", "/api/settings", headers=self._auth())
+        self.assertEqual(code, 200, body)
+        self.assertNotIn("123:abc", body)
+        notify = json.loads(body)["settings"]["notify"]
+        self.assertNotIn("telegram_token", notify)
+        self.assertTrue(notify["telegram_set"])
+        self.assertEqual(notify["telegram_chat_id"], "111")
+        self.assertIn("telegram", notify["channels"])
+        self.assertEqual(notify["problem"], "")
+
+        code, body, _ = self._req("PUT", "/api/settings",
+                                  {"telegram_chat_id": "222"},
+                                  headers=self._auth())
+        self.assertEqual(code, 200, body)
+        saved = C.load_config()["settings"]["notify"]
+        self.assertEqual(saved["telegram_chat_id"], "222")
+        self.assertEqual(saved["telegram_token"], "123:abc")
+
+        code, _, _ = self._req("PUT", "/api/settings",
+                               {"telegram_chat_id": ""},
+                               headers=self._auth())
+        self.assertEqual(code, 400)
+        self.assertEqual(C.load_config()["settings"]["notify"]["telegram_chat_id"],
+                         "222")
+
+    def test_sync_start_passes_force_flag(self):
+        seen = {}
+
+        def fake_start_job(kind, argv, mutating=True):
+            seen["kind"] = kind
+            seen["argv"] = list(argv)
+            seen["mutating"] = mutating
+            job = W.Job(kind, argv, mutating)
+            job.done = True
+            return job
+
+        old_sync = W._current_sync
+        try:
+            with patch.object(W, "_engine_sync_busy", return_value=False), \
+                 patch.object(W, "start_job", side_effect=fake_start_job):
+                code, body, _ = self._req("POST", "/api/sync",
+                                          {"force": True, "dry_run": True},
+                                          headers=self._auth())
+            self.assertEqual(code, 202, body)
+            self.assertEqual(seen.get("kind"), "sync")
+            self.assertIn("--force", seen.get("argv", []))
+            self.assertIn("--dry-run", seen.get("argv", []))
+        finally:
+            W._current_sync = old_sync
+
 
 class TestTenOutOfTenFixes(unittest.TestCase):
     def test_github_token_is_url_quoted(self):

@@ -102,6 +102,7 @@
     if (opts.to) body.to = opts.to;
     if (opts.repos) body.repos = opts.repos;
     if (opts.retry_failed) body.retry_failed = true;
+    if (opts.force) body.force = true;
     return api("POST", "/api/sync", body)
       .then(function (r) {
         _activeJob = r.job_id;
@@ -161,7 +162,8 @@
       var title = opts.title || "Confirm";
       var message = opts.message || "Are you sure?";
       var confirmLabel = opts.confirmText || "Confirm";
-      var cancelLabel = opts.cancelText || "Cancel";
+      var hasCancel = opts.cancelText !== null;
+      var cancelLabel = hasCancel ? (opts.cancelText || "Cancel") : "";
       var danger = (opts.danger !== undefined) ? !!opts.danger
         : /remove|delete|disable|rewrite|prune/i.test(message + " " + title);
       // prompt: the user must retype this exact text (used before anything
@@ -194,7 +196,7 @@
             ' role="alert"></p></div>'
           : "") +
         '<div class="modal-foot">' +
-          '<button class="btn" id="gs-modal-cancel" type="button">' + esc(cancelLabel) + "</button>" +
+          (hasCancel ? '<button class="btn" id="gs-modal-cancel" type="button">' + esc(cancelLabel) + "</button>" : "") +
           '<button class="btn ' + (danger ? "danger" : "primary") + '" id="gs-modal-ok" type="button">' + esc(confirmLabel) + "</button>" +
         "</div>";
 
@@ -217,21 +219,23 @@
           e.preventDefault();
           cleanup(false);
         } else if (e.key === "Tab") {
-          var focusable = [cancelBtn, okBtn];
-          if (promptEl) focusable = [promptEl, cancelBtn, okBtn];
+          var focusable = [];
+          if (promptEl) focusable.push(promptEl);
+          if (cancelBtn) focusable.push(cancelBtn);
+          focusable.push(okBtn);
           var idx = focusable.indexOf(document.activeElement);
           if (e.shiftKey) {
             if (idx <= 0) { focusable[focusable.length - 1].focus(); e.preventDefault(); }
           } else {
             if (idx === -1 || idx >= focusable.length - 1) { focusable[0].focus(); e.preventDefault(); }
           }
-        } else if (e.key === "Enter" && promptEl) {
+        } else if (e.key === "Enter" && promptEl && document.activeElement === promptEl) {
           e.preventDefault();
           okBtn.click();
         }
       }
 
-      cancelBtn.addEventListener("click", function () { cleanup(false); });
+      if (cancelBtn) cancelBtn.addEventListener("click", function () { cleanup(false); });
       okBtn.addEventListener("click", function () {
         if (!promptEl) { cleanup(true); return; }
         var typed = (promptEl.value || "").trim();
@@ -247,7 +251,7 @@
         if (e.target === backdrop) cleanup(false);
       });
       document.addEventListener("keydown", onKey);
-      (promptEl || (danger ? cancelBtn : okBtn)).focus();
+      (promptEl || (danger && cancelBtn ? cancelBtn : okBtn)).focus();
     });
   }
 
@@ -330,8 +334,10 @@
           'type="button">Got it</button></div>' +
       "</div>";
     document.body.appendChild(backdrop);
+    var okBtn = document.getElementById("gs-keys-ok");
     var esc_ = function (e) {
       if (e.key === "Escape" || e.key === "Enter") { e.preventDefault(); close(); }
+      else if (e.key === "Tab") { e.preventDefault(); if (okBtn) okBtn.focus(); }
     };
     function close() {
       document.removeEventListener("keydown", esc_, true);
@@ -339,11 +345,13 @@
       if (prevFocus && prevFocus.focus) prevFocus.focus();
     }
     document.addEventListener("keydown", esc_, true);
-    document.getElementById("gs-keys-ok").addEventListener("click", close);
+    if (okBtn) {
+      okBtn.addEventListener("click", close);
+      okBtn.focus();
+    }
     backdrop.addEventListener("click", function (e) {
       if (e.target === backdrop) close();
     });
-    document.getElementById("gs-keys-ok").focus();
   }
 
   function wireShortcuts() {
@@ -429,10 +437,10 @@
     return '<span class="badge ' + m[0] + '">' + esc(m[1]) + "</span>";
   }
   function stateClass(line) {
-    if (/FAIL|failed|error|DEAD|CRIT/i.test(line)) return "l-bad";
-    if (/WARN|partial|PART|skip/i.test(line)) return "l-warn";
-    if (/ OK |===|done|ok\b/i.test(line)) return "l-ok";
     if (/^\[.*?\]\s+===/.test(line)) return "l-head";
+    if (/(?:^|[\s(\[])(FAIL|failed|error|DEAD|CRIT)(?=[\s,:;)\]]|$)/i.test(line)) return "l-bad";
+    if (/(?:^|[\s(\[])(WARN|partial|PART|skip|skipped)(?=[\s,:;)\]]|$)/i.test(line)) return "l-warn";
+    if (/ OK |===|\bdone\b|\bok\b/i.test(line)) return "l-ok";
     return "";
   }
 
@@ -609,7 +617,7 @@
             : "Sign-in failed — check your credentials.";
         });
     }
-    host.addEventListener("submit", function (e) { e.preventDefault(); submit(); });
+    host.onsubmit = function (e) { e.preventDefault(); submit(); };
     var ut = document.getElementById("use-token");
     if (ut) ut.addEventListener("click", function (e) {
       e.preventDefault(); renderLoginForm({ password_set: false });
@@ -688,7 +696,9 @@
 
   function doLogout(e) {
     if (e) e.preventDefault();
-    api("GET", "/api/logout").then(function () { location.href = "index.html"; });
+    api("GET", "/api/logout")
+      .then(function () { location.href = "index.html"; })
+      .catch(function (err) { toast(apiError(err), "bad"); });
   }
 
   function setStatus(text, cls) {
@@ -745,7 +755,7 @@
           return api("POST", "/api/pause", {}).then(function (res) {
             toast(res.paused ? "Sync paused globally" : "Sync resumed", "ok");
             refreshStatus();
-          });
+          }).catch(function (e) { toast(apiError(e), "bad"); });
         });
       });
     }
@@ -763,9 +773,11 @@
           }
         },
         onDone: function (d) {
-          if (bar) bar.style.width = "100%";
+          if (bar) { bar.style.width = "100%"; bar.setAttribute("aria-valuenow", "100"); }
           if (stop) stop.classList.add("hide");
-          setTimeout(function () { if (bar) bar.style.width = "0%"; }, 800);
+          setTimeout(function () {
+            if (bar) { bar.style.width = "0%"; bar.setAttribute("aria-valuenow", "0"); }
+          }, 800);
           setStatus(d.exit === 0 ? "sync complete" :
                     "sync finished (exit " + d.exit + ")", d.exit === 0 ? "ok" : "");
           toast(d.exit === 0 ? "Sync finished" :
@@ -813,8 +825,8 @@
         if (dryBtn) { dryBtn.disabled = true; dryBtn.title = "No runnable routes configured"; }
         if (syncBtn) { syncBtn.disabled = true; syncBtn.title = "No runnable routes configured"; }
       } else {
-        if (dryBtn) { dryBtn.disabled = false; dryBtn.title = ""; }
-        if (syncBtn) { syncBtn.disabled = false; syncBtn.title = ""; }
+        if (dryBtn) { dryBtn.disabled = false; dryBtn.title = "Dry run"; }
+        if (syncBtn) { syncBtn.disabled = false; syncBtn.title = "Sync now"; }
       }
       if (s.paused) { setStatus("PAUSED · all syncs suspended", "warn"); return; }
       if (s.syncing) { setStatus("syncing…", "live"); return; }
