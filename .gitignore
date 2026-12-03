@@ -21,3 +21,4 @@ sync.lock
 
 # operator notes for this machine: local-only, never shipped
 AGENTS.md
+.worktrees/
