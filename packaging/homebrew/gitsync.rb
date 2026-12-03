@@ -1,10 +1,10 @@
 class Gitsync < Formula
   desc "Multi-platform git repository sync tool (GitHub, GitLab, Forgejo, local)"
   homepage "https://github.com/SeaXen/gitsync"
-  url "https://github.com/SeaXen/gitsync/archive/refs/tags/v2.1.23.tar.gz"
+  url "https://github.com/SeaXen/gitsync/archive/refs/tags/v2.1.24.tar.gz"
   # Template formula: update sha256 upon release tag creation via:
-  #   curl -fsSL https://github.com/SeaXen/gitsync/archive/refs/tags/v2.1.23.tar.gz | sha256sum
-  sha256 "99cbbbe16bec9fe2f17f73e27965954a31f361c092a08700babd62b77328184f"
+  #   curl -fsSL https://github.com/SeaXen/gitsync/archive/refs/tags/v2.1.24.tar.gz | sha256sum
+  sha256 "95e9ac93c4d030be94280b75bcccb71a88ff7688848767b237fac896ad895fe3"
   license "MIT"
 
   depends_on "python@3.12"
