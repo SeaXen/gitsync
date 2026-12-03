@@ -4027,9 +4027,16 @@ def _dashboard_cards(G, Y, R, dim):
 
     cfg = _cached_config()
     sched = C.setting(cfg, "schedule", "hourly")
+    sched_short = {
+        "hourly": "hourly",
+        "6h": "every 6h",
+        "12h": "every 12h",
+        "daily": "daily",
+        "weekly": "weekly",
+        "off": "off",
+    }.get(sched, sched)
     nxt = _next_run_text()
-    cards.append(("SCHEDULE", "every %s" % sched if sched != "hourly"
-                  else "hourly",
+    cards.append(("SCHEDULE", sched_short,
                   "next: %s" % nxt,
                   dim if nxt in ("not scheduled", "off") else G))
 

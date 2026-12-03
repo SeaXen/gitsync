@@ -1,8 +1,20 @@
-/* Dashboard — mirrors the design's index.html, fed by the API.
-   Live sync progress arrives via the global sync coordinator (the top bar
-   owns Sync/Dry-run); here we reflect the run in the card + log. */
+/* Overview — dedicated onboarding when unconfigured; 4-stat health strip,
+   actionable alerts, sites + routes summary, and recent activity when ready. */
 (function () {
   var G = window.Gitsync;
+
+  var WIZ = { plats: null, routes: null, hasRunnableRoutes: null, started: false, forceShow: false };
+  var TYPES = ["github", "gitlab", "forgejo", "gitea", "bitbucket", "local"];
+  var DEFAULT_URLS = {
+    github: "https://github.com",
+    gitlab: "https://gitlab.com",
+    forgejo: "https://codeberg.org",
+    gitea: "https://gitea.example.com",
+    bitbucket: "https://bitbucket.org"
+  };
+
+  var _platTimer = null;
+  var lastStatus = null;
 
   function lineHtml(line, cls) {
     return '<div class="' + cls + '">' + G.esc(line) + "</div>";
@@ -38,254 +50,379 @@
     });
   }
 
-  // ---- first-run wizard ------------------------------------------------
-  // Four steps, all driven by the same API the individual pages use: add two
-  // sites, connect them, pick (or take all) repos, preview, then sync. It
-  // only appears while the config has no routes, so an existing setup never
-  // sees it; "Hide" remembers that for the rest of the browser session.
-  // started: once a sync has been launched from here, the wizard stays on
-  // screen for the rest of the session — refresh() runs after every job and
-  // would otherwise wipe it the moment the first route appears
-  var WIZ = { plats: null, routes: null, started: false };
-  var TYPES = ["github", "gitlab", "forgejo", "gitea", "bitbucket", "local"];
-
-  function wizardHost() { return document.getElementById("wizard-host"); }
+  // ---- Onboarding (focused view when no runnable routes exist) ----
+  function shouldShowOnboarding() {
+    if (WIZ.started || WIZ.forceShow) return true;
+    try {
+      if (sessionStorage.getItem("gs-wizard-off") === "1") return false;
+    } catch (e) {}
+    if (!WIZ.routes) return false;
+    if (!WIZ.routes.length) return true;
+    return WIZ.hasRunnableRoutes === false;
+  }
 
   function wizardCheck() {
-    var host = wizardHost();
-    if (!host) return;
+    var wizHost = document.getElementById("wizard-host");
+    var dashBody = document.getElementById("dash-configured");
+    if (!wizHost || !dashBody) return;
     if (!WIZ.plats || !WIZ.routes) return;
-    try {
-      if (sessionStorage.getItem("gs-wizard-off") === "1") { host.innerHTML = ""; return; }
-    } catch (e) { /* private mode */ }
-    if (WIZ.hasRunnableRoutes !== false && WIZ.routes.length && !WIZ.started) {
-      host.innerHTML = "";
+    var showWiz = shouldShowOnboarding();
+    wizHost.classList.toggle("hide", !showWiz);
+    dashBody.classList.toggle("hide", showWiz);
+    if (!showWiz) {
+      wizHost.innerHTML = "";
       return;
     }
-    if (WIZ.started) {
-      return;                 // mid-flight: leave the wizard exactly as it is
-    }
-    renderWizard();
+    if (!WIZ.started) renderWizard();
   }
 
   function wizErr(e) { G.toast(G.apiError(e), "bad"); }
 
   function renderWizard() {
-    var host = wizardHost();
+    var host = document.getElementById("wizard-host");
     if (!host) return;
     var live = (WIZ.plats || []).filter(function (p) { return p.enabled; });
     var names = live.map(function (p) { return p.name; });
     var ready = live.length >= 2;
-    var html = '<section class="card" id="wizard-card"><div class="bar"><div>' +
-      '<span class="route-title">First run — four steps to a working backup</span>' +
-      '<div class="muted sub">Add two sites, connect them, pick repos, preview, sync. ' +
-      'Nothing is pushed until the last step.</div></div>' +
-      '<div class="actions"><button class="btn sm ghost" id="wiz-hide" type="button">Hide</button></div></div>' +
+    var hasRoute = (WIZ.routes || []).length > 0;
+    var curType = (document.getElementById("wiz-type") || {}).value || "github";
 
-      '<div class="stack mt">' +
-      '<div><b>1. Sites</b> ' + (ready
-        ? '<span class="chip ok">' + names.map(G.esc).join(" + ") + "</span>"
-        : '<span class="muted">— add at least two (a source and a target)</span>') + "</div>" +
-      (ready ? "" :
-        '<div class="form-grid mt">' +
-        G.field("Type", G.select("wiz-type", "github", TYPES)) +
-        G.field("Name", '<input type="text" id="wiz-name" spellcheck="false" placeholder="github…">', "short, used in routes") +
-        G.field("Token", '<input type="password" id="wiz-token" autocomplete="off" spellcheck="false" placeholder="paste a token…">', "write-only; skipped for a local folder") +
-        G.field("Folder", '<input type="text" id="wiz-path" spellcheck="false" placeholder="/path/to/bare/repos (type=local)…">') +
-        "</div>" +
-        '<div class="actions mt"><button class="btn primary" id="wiz-add" type="button">Add site</button>' +
-        '<span class="muted" id="wiz-add-status"></span></div>') +
+    host.innerHTML =
+      '<div class="wiz-wrap">' +
+        '<section class="card">' +
+          '<div class="bar">' +
+            '<div><span class="route-title">Quick mirror a single repository</span>' +
+            '<div class="muted sub">Paste any repository URL to mirror it into a local backup folder right away.</div></div>' +
+          '</div>' +
+          '<div class="form-grid mt">' +
+            G.field("Repository URL", '<input type="url" id="qa-url" name="quick_url" placeholder="https://github.com/owner/repo" spellcheck="false">') +
+            G.field("Access token (private repos only)", '<input type="password" id="qa-token" name="quick_token" autocomplete="off" spellcheck="false" placeholder="Leave blank for public repos">') +
+          '</div>' +
+          '<div class="actions">' +
+            '<button class="btn primary" id="qa-go" type="button">' + G.I.plus + '<span>Mirror repository</span></button>' +
+          '</div>' +
+          '<div class="viewer mt hide" id="qa-log" role="log" aria-live="polite" tabindex="0" aria-label="Quick mirror output"></div>' +
+        '</section>' +
 
-      '<div class="mt"><b>2. Route</b> ' + (WIZ.routes.length
-        ? '<span class="chip ok">' + G.esc(WIZ.routes[0].name) + "</span>"
-        : '<span class="muted">— pick which site is copied to which</span>') + "</div>" +
-      (WIZ.routes.length ? "" : ready ?
-        '<div class="form-grid mt">' +
-        G.field("Source (truth)", G.select("wiz-src", names[0], names)) +
-        '<div class="field"><label>Targets</label><div class="u-col6">' +
-          names.map(function (n, i) {
-            return '<label class="check"><input type="checkbox" class="wiz-t" value="' +
-              G.esc(n) + '"' + (i === 1 ? " checked" : "") + "> " + G.esc(n) + "</label>";
-          }).join("") + "</div></div></div>" +
-        '<div class="actions mt"><button class="btn primary" id="wiz-route" type="button">Create route</button></div>'
-        : '<div class="muted u-fs125">Add your second site above first.</div>') +
+        '<section class="card" id="wizard-card">' +
+          '<div class="bar">' +
+            '<div><span class="route-title">Guided multi-platform setup</span>' +
+            '<div class="muted sub">Three steps: connect two sites, link them with a route, then run your first sync.</div></div>' +
+            '<div class="actions">' +
+              '<button class="btn sm ghost" id="wiz-scopes" type="button">' + G.I.shield + '<span>Token scopes</span></button>' +
+              '<button class="btn sm ghost" id="wiz-hide" type="button">Skip to overview</button>' +
+            '</div>' +
+          '</div>' +
 
-      '<div class="mt"><b>3. Repos</b> <span class="muted">— optional: copy everything, or tick what you want</span></div>' +
-      (WIZ.routes.length ?
-        '<div class="actions mt"><button class="btn" id="wiz-repos" type="button">List repos</button>' +
-        '<button class="btn ghost" id="wiz-skiprepos" type="button">Take all of them</button></div>' +
-        '<div id="wiz-repo-list" class="stack mt"></div>'
-        : '<div class="muted u-fs125">Create the route first.</div>') +
+          '<div class="wiz-step mt ' + (ready ? "done" : "") + '">' +
+            '<div class="wiz-step-head">' +
+              '<div><span class="wiz-num">1</span><strong>Connect sites</strong> ' +
+                (ready ? '<span class="chip ok">' + names.map(G.esc).join(" · ") + '</span>'
+                       : '<span class="muted">(' + live.length + '/2 connected)</span>') +
+              '</div>' +
+            '</div>' +
+            (ready ? "" :
+              '<div class="form-grid">' +
+                G.field("Platform type", G.select("wiz-type", curType, TYPES)) +
+                G.field("Short name", '<input type="text" id="wiz-name" spellcheck="false" placeholder="e.g. github, local-backup">', "Used to identify this site in routes") +
+                '<div id="wiz-url-wrap">' +
+                  G.field("Instance URL", '<input type="url" id="wiz-url" spellcheck="false" placeholder="https://github.com">') +
+                '</div>' +
+                '<div id="wiz-tok-wrap">' +
+                  G.field("API token", '<input type="password" id="wiz-token" autocomplete="off" spellcheck="false" placeholder="Paste token (or use GitHub browser login)">') +
+                '</div>' +
+                '<div id="wiz-path-wrap" class="hide">' +
+                  G.field("Local backup folder", '<input type="text" id="wiz-path" spellcheck="false" placeholder="/path/to/bare/mirrors">') +
+                '</div>' +
+              '</div>' +
+              '<div class="actions mt">' +
+                '<button class="btn primary" id="wiz-add" type="button">Add site</button>' +
+                '<button class="btn" id="wiz-gh-login" type="button">Sign in with GitHub (Browser)</button>' +
+              '</div>') +
+          '</div>' +
 
-      '<div class="mt"><b>4. Preview, then sync</b> <span class="muted">— a dry run changes nothing</span></div>' +
-      (WIZ.routes.length ?
-        '<div class="actions mt"><button class="btn" id="wiz-preview" type="button">Preview</button>' +
-        '<button class="btn primary" id="wiz-sync" type="button">Run first sync</button></div>'
-        : '<div class="muted u-fs125">Preview unlocks once the route exists.</div>') +
-      '<div class="viewer mt hide" id="wiz-log" role="log" aria-live="polite" tabindex="0" aria-label="Wizard output"></div>' +
-      "</div></section>";
-    host.innerHTML = html;
+          '<div class="wiz-step mt ' + (hasRoute ? "done" : "") + '">' +
+            '<div class="wiz-step-head">' +
+              '<div><span class="wiz-num">2</span><strong>Create sync route</strong> ' +
+                (hasRoute ? '<span class="chip ok">' + G.esc(WIZ.routes[0].name) + '</span>'
+                          : '<span class="muted">Choose source and backup target(s)</span>') +
+              '</div>' +
+            '</div>' +
+            (hasRoute ? "" : ready ?
+              '<div class="form-grid">' +
+                G.field("Source (truth)", G.select("wiz-src", names[0], names)) +
+                G.field("Mode", G.select("wiz-mode", "safe", [
+                  { v: "safe", l: "Safe — never deletes or force-pushes" },
+                  { v: "full", l: "Full mirror — exact copy (prunes old refs)" }
+                ])) +
+                '<div class="field"><label>Backup targets</label><div class="u-col6">' +
+                  names.map(function (n, i) {
+                    return '<label class="check"><input type="checkbox" class="wiz-t" value="' +
+                      G.esc(n) + '"' + (i === 1 ? " checked" : "") + "> " + G.esc(n) + "</label>";
+                  }).join("") +
+                '</div></div>' +
+              '</div>' +
+              '<div class="actions mt"><button class="btn primary" id="wiz-route" type="button">Create route</button></div>'
+              : '<div class="muted u-fs125">Connect at least two sites in Step 1 first.</div>') +
+          '</div>' +
+
+          '<div class="wiz-step mt">' +
+            '<div class="wiz-step-head">' +
+              '<div><span class="wiz-num">3</span><strong>Select repos &amp; sync</strong></div>' +
+            '</div>' +
+            (hasRoute ?
+              '<div class="actions">' +
+                '<button class="btn" id="wiz-repos" type="button">Pick specific repos</button>' +
+                '<button class="btn" id="wiz-preview" type="button">' + G.I.eye + '<span>Preview (dry run)</span></button>' +
+                '<button class="btn primary" id="wiz-sync" type="button">' + G.I.sync + '<span>Run first sync</span></button>' +
+              '</div>' +
+              '<div id="wiz-repo-list" class="stack mt"></div>'
+              : '<div class="muted u-fs125">Create a route in Step 2 to unlock preview and sync.</div>') +
+            '<div class="viewer mt hide" id="wiz-log" role="log" aria-live="polite" tabindex="0" aria-label="Setup sync output"></div>' +
+          '</div>' +
+        '</section>' +
+      '</div>';
+
+    // Wire Quick Mirror URL
+    document.getElementById("qa-go").addEventListener("click", function () {
+      var url = (document.getElementById("qa-url").value || "").trim();
+      var tok = (document.getElementById("qa-token").value || "").trim();
+      if (!url) { G.toast("Paste a repository URL first", "warn"); return; }
+      var btn = this;
+      G.busy(btn, function () {
+        return G.api("POST", "/api/repos/quick-add", { url: url, token: tok, sync_now: true })
+          .then(function (r) {
+            G.toast("Added " + r.repo + " (" + r.platform + " → " + r.target + ")", "ok");
+            var qaLog = document.getElementById("qa-log");
+            if (r.job_id && qaLog) {
+              WIZ.started = true;
+              qaLog.classList.remove("hide");
+              qaLog.innerHTML = '<div class="muted"><span class="spinner"></span>Mirroring ' + G.esc(r.repo) + '…</div>';
+              G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(r.job_id), {
+                onLine: function (line, cls) {
+                  var sp = qaLog.querySelector(".spinner");
+                  if (sp && sp.parentElement) sp.parentElement.remove();
+                  var div = document.createElement("div");
+                  div.className = cls; div.textContent = line;
+                  qaLog.appendChild(div); qaLog.scrollTop = qaLog.scrollHeight;
+                },
+                onDone: function (d) {
+                  G.toast(d.exit === 0 ? "Repository mirrored!" : "Mirror finished with warnings", d.exit === 0 ? "ok" : "warn");
+                  WIZ.started = false;
+                  WIZ.forceShow = false;
+                  refresh();
+                }
+              });
+            } else {
+              refresh();
+            }
+          }).catch(wizErr);
+      });
+    });
+
+    // Dynamic field toggling in Step 1
+    var typeSel = document.getElementById("wiz-type");
+    function syncWizFields() {
+      if (!typeSel) return;
+      var t = typeSel.value;
+      var isLocal = t === "local";
+      var urlW = document.getElementById("wiz-url-wrap");
+      var tokW = document.getElementById("wiz-tok-wrap");
+      var pathW = document.getElementById("wiz-path-wrap");
+      var ghBtn = document.getElementById("wiz-gh-login");
+      var nameIn = document.getElementById("wiz-name");
+      var urlIn = document.getElementById("wiz-url");
+      if (urlW) urlW.classList.toggle("hide", isLocal);
+      if (tokW) tokW.classList.toggle("hide", isLocal);
+      if (pathW) pathW.classList.toggle("hide", !isLocal);
+      if (ghBtn) ghBtn.classList.toggle("hide", t !== "github");
+      if (urlIn && !urlIn.value) urlIn.placeholder = DEFAULT_URLS[t] || "https://…";
+      if (nameIn && !nameIn.dataset.touched) nameIn.placeholder = t === "local" ? "local-backup" : t;
+    }
+    if (typeSel) {
+      typeSel.addEventListener("change", syncWizFields);
+      syncWizFields();
+    }
+    var wizName = document.getElementById("wiz-name");
+    if (wizName) wizName.addEventListener("input", function () { wizName.dataset.touched = "1"; });
 
     document.getElementById("wiz-hide").addEventListener("click", function () {
       try { sessionStorage.setItem("gs-wizard-off", "1"); } catch (e) {}
-      host.innerHTML = "";
+      WIZ.forceShow = false;
+      wizardCheck();
     });
+    document.getElementById("wiz-scopes").addEventListener("click", showScopesDialog);
+
+    var ghLogin = document.getElementById("wiz-gh-login");
+    if (ghLogin) ghLogin.addEventListener("click", function () {
+      location.href = "platforms.html#github-login";
+    });
+
     var add = document.getElementById("wiz-add");
-    if (add) add.addEventListener("click", function () {
-      G.busy(add, function () { return wizAdd(); });
-    });
-    var r = document.getElementById("wiz-route");
-    if (r) r.addEventListener("click", function () { G.busy(r, function () { return wizRoute(); }); });
+    if (add) add.addEventListener("click", function () { G.busy(add, wizAdd); });
+    var rBtn = document.getElementById("wiz-route");
+    if (rBtn) rBtn.addEventListener("click", function () { G.busy(rBtn, wizRoute); });
     var rl = document.getElementById("wiz-repos");
-    if (rl) rl.addEventListener("click", function () { G.busy(rl, function () { return wizListRepos(); }); });
-    var sk = document.getElementById("wiz-skiprepos");
-    if (sk) sk.addEventListener("click", function () {
-      G.api("PUT", "/api/routes/" + encodeURIComponent(WIZ.routes[0].name),
-        { clear_filters: true }).then(function () {
-          G.toast("every repo on the source will be copied", "ok");
-          wizSync(true);
-        }).catch(wizErr);
-    });
+    if (rl) rl.addEventListener("click", function () { G.busy(rl, wizListRepos); });
     var pv = document.getElementById("wiz-preview");
     if (pv) pv.addEventListener("click", function () { G.busy(pv, function () { return wizSync(true); }); });
     var sy = document.getElementById("wiz-sync");
     if (sy) sy.addEventListener("click", function () {
-      return G.modalConfirm({
-        title: "Run the first sync",
-        message: "This pushes mirrors to your target site. It never deletes anything in safe mode.",
-        confirmText: "Sync now"
-      }).then(function (ok) { if (ok) return wizSync(false); });
+      G.modalConfirm({
+        title: "Run first sync",
+        message: "Push mirrors to your target site(s). Safe mode never deletes existing repositories or branches.",
+        confirmText: "Sync now",
+        danger: false
+      }).then(function (ok) { if (ok) wizSync(false); });
     });
+  }
+
+  function showScopesDialog() {
+    G.api("GET", "/api/scopes").then(function (d) {
+      var msg = (d.scopes || []).map(function (g) {
+        return g.title + " (min: " + g.minimum + ")\n" +
+          (g.scopes || []).map(function (s) { return "  • " + s.scope + " — " + s.why; }).join("\n");
+      }).join("\n\n");
+      G.modalConfirm({
+        title: "Required token scopes",
+        message: msg || "No scope information available.",
+        confirmText: "Close",
+        cancelText: null,
+        wide: true
+      });
+    }).catch(wizErr);
   }
 
   function wizAdd() {
     var t = document.getElementById("wiz-type").value;
-    var body = { type: t, name: (document.getElementById("wiz-name").value || "").trim() };
-    if (!body.name) { G.toast("give the site a short name", "warn"); return Promise.resolve(); }
+    var name = (document.getElementById("wiz-name").value || "").trim() || (t === "local" ? "local-backup" : t);
+    var body = { type: t, name: name };
     if (t === "local") {
       body.path = (document.getElementById("wiz-path").value || "").trim();
+      if (!body.path) { G.toast("Enter a local folder path", "warn"); return Promise.resolve(); }
     } else {
+      var u = (document.getElementById("wiz-url").value || "").trim();
+      if (u) body.url = u;
       var tok = (document.getElementById("wiz-token").value || "").trim();
       if (tok) body.token = tok;
     }
-    var st = document.getElementById("wiz-add-status");
     return G.api("POST", "/api/platforms", body).then(function (d) {
       var ok = !(d.test && d.test.ok === false);
-      G.toast("added " + body.name + (ok ? "" : " — test failed: " +
-        ((d.test && d.test.info) || "")), ok ? "ok" : "warn");
+      G.toast("Added " + body.name + (ok ? "" : " — check connection: " + ((d.test && d.test.info) || "")),
+              ok ? "ok" : "warn");
       return G.api("GET", "/api/platforms");
     }).then(function (d) {
       WIZ.plats = d.platforms || [];
       renderWizard();
-      var s2 = document.getElementById("wiz-add-status");
-      if (s2) s2.textContent = "added — add one more site";
-    }).catch(function (e) {
-      if (st) st.textContent = "";
-      wizErr(e);
-    });
+    }).catch(wizErr);
   }
 
   function wizRoute() {
-    var targets = Array.prototype.slice.call(
-      document.querySelectorAll(".wiz-t:checked")).map(function (c) { return c.value; });
-    var body = { name: "main", source: document.getElementById("wiz-src").value,
-                 targets: targets };
-    return G.api("POST", "/api/routes", body).then(function () {
-      G.toast("route main created", "ok");
-      return G.api("GET", "/api/routes");
-    }).then(function (d) {
-      WIZ.routes = d.routes || [];
-      renderWizard();
-    }).catch(wizErr);
+    var src = document.getElementById("wiz-src").value;
+    var targets = Array.prototype.slice.call(document.querySelectorAll(".wiz-t:checked"))
+      .map(function (c) { return c.value; })
+      .filter(function (t) { return t !== src; });
+    if (!targets.length) { G.toast("Pick at least one target different from the source", "warn"); return Promise.resolve(); }
+    var mode = (document.getElementById("wiz-mode") || {}).value || "safe";
+    return G.api("POST", "/api/routes", { name: "main", source: src, targets: targets, mode: mode })
+      .then(function () {
+        G.toast("Route 'main' created", "ok");
+        return G.api("GET", "/api/routes");
+      }).then(function (d) {
+        WIZ.routes = d.routes || [];
+        renderWizard();
+      }).catch(wizErr);
   }
 
   function wizListRepos() {
     var name = WIZ.routes[0].name;
     var host = document.getElementById("wiz-repo-list");
-    host.innerHTML = G.loading("listing repos…");
-    return G.api("GET", "/api/repos?platform=" +
-      encodeURIComponent(WIZ.routes[0].source)).then(function (d) {
+    host.innerHTML = G.loading("Listing repositories…");
+    return G.api("GET", "/api/repos?platform=" + encodeURIComponent(WIZ.routes[0].source)).then(function (d) {
       var rows = d.repos || [];
       if (!rows.length) {
-        host.innerHTML = '<div class="muted">No repos found on the source — ' +
-          "check the token, or use a local folder that holds bare repos.</div>";
+        host.innerHTML = '<div class="muted">No repositories found on the source — check your token or folder.</div>';
         return;
       }
-      host.innerHTML = '<div class="muted u-fs125">' + rows.length +
-        " repos — untick any you do not want:</div>" +
-        '<div class="u-col6 u-mt8">' + rows.map(function (r) {
+      host.innerHTML = '<div class="muted u-fs125">' + rows.length + ' repos — untick any you want to skip:</div>' +
+        '<div class="u-col6 u-scroll-list u-mt8">' + rows.map(function (r) {
           return '<label class="check"><input type="checkbox" class="wiz-repo" value="' +
-            G.esc(r.name) + '" checked> ' + G.esc(r.name) +
-            (r.private ? ' <span class="chip">private</span>' : "") + "</label>";
+            G.esc(r.name) + '" checked> <span class="mono">' + G.esc(r.name) + "</span>" +
+            (r.private ? ' <span class="badge muted">private</span>' : "") + "</label>";
         }).join("") + "</div>" +
-        '<div class="actions mt"><button class="btn primary" id="wiz-saverepos" type="button">' +
-        "Save selection</button></div>";
+        '<div class="actions mt"><button class="btn primary" id="wiz-saverepos" type="button">Save selection &amp; preview</button></div>';
       document.getElementById("wiz-saverepos").addEventListener("click", function () {
-        var inc = Array.prototype.slice.call(
-          document.querySelectorAll(".wiz-repo:checked")).map(function (c) { return c.value; });
-        if (!inc.length) { G.toast("tick at least one repo, or use Take all", "warn"); return; }
-        G.api("PUT", "/api/routes/" + encodeURIComponent(name), { include: inc })
-          .then(function () {
-            G.toast(inc.length + " repos selected", "ok");
-            return wizSync(true);
-          }).catch(wizErr);
+        var inc = Array.prototype.slice.call(document.querySelectorAll(".wiz-repo:checked"))
+          .map(function (c) { return c.value; });
+        if (!inc.length) { G.toast("Select at least one repository", "warn"); return; }
+        G.api("PUT", "/api/routes/" + encodeURIComponent(name), { include: inc }).then(function () {
+          G.toast(inc.length + " repositories selected", "ok");
+          return wizSync(true);
+        }).catch(wizErr);
       });
-    }).catch(function (e) {
-      host.innerHTML = G.errorBox(e);
-    });
+    }).catch(function (e) { host.innerHTML = G.errorBox(e); });
   }
 
   function wizSync(dry) {
     WIZ.started = true;
     var log = document.getElementById("wiz-log");
     if (log) { log.classList.remove("hide"); log.innerHTML = ""; }
-    return G.api("POST", "/api/sync", { dry_run: !!dry, route: WIZ.routes[0].name })
-      .then(function (r) {
-        if (log) {
-          log.innerHTML = '<div class="muted" id="wiz-log-spin"><span class="spinner"></span>' +
-            (dry ? "previewing…" : "syncing…") + "</div>";
-        }
-        function clearWizSpin() {
-          var sp = document.getElementById("wiz-log-spin");
-          if (sp) sp.remove();
-        }
-        G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(r.job_id), {
-          onLine: function (line, cls) {
-            if (!log) return;
-            clearWizSpin();
-            var div = document.createElement("div");
-            div.className = cls; div.textContent = line;
-            log.appendChild(div); log.scrollTop = log.scrollHeight;
-          },
-          onDone: function (d) {
-            clearWizSpin();
-            G.toast((dry ? "preview" : "first sync") +
-              (d.exit === 0 ? " finished" : " finished with errors"),
-              d.exit === 0 ? "ok" : "bad");
-            if (!dry && d.exit === 0 && log) {
-              log.appendChild(document.createElement("div")).textContent =
-                "✓ done — this route is now on the timer; the dashboard shows the next run.";
-            }
+    return G.api("POST", "/api/sync", { dry_run: !!dry, route: WIZ.routes[0].name }).then(function (r) {
+      if (log) {
+        log.innerHTML = '<div class="muted" id="wiz-log-spin"><span class="spinner"></span>' +
+          (dry ? "Previewing…" : "Syncing…") + "</div>";
+      }
+      function clearSpin() {
+        var sp = document.getElementById("wiz-log-spin");
+        if (sp) sp.remove();
+      }
+      G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(r.job_id), {
+        onLine: function (line, cls) {
+          if (!log) return;
+          clearSpin();
+          var div = document.createElement("div");
+          div.className = cls; div.textContent = line;
+          log.appendChild(div); log.scrollTop = log.scrollHeight;
+        },
+        onDone: function (d) {
+          clearSpin();
+          G.toast((dry ? "Preview" : "First sync") +
+            (d.exit === 0 ? " finished" : " finished with errors"), d.exit === 0 ? "ok" : "bad");
+          if (!dry && d.exit === 0 && log) {
+            var doneLine = document.createElement("div");
+            doneLine.className = "l-ok";
+            doneLine.textContent = "Done — scheduled sync is active. Refreshing overview…";
+            log.appendChild(doneLine);
+            setTimeout(function () {
+              WIZ.started = false;
+              WIZ.forceShow = false;
+              refresh();
+            }, 1200);
+          } else {
             refresh();
-          },
-          onLost: clearWizSpin
-        });
-      }).catch(function (e) {
-        if (e && e.status === 409) G.toast(e.error || "a sync is already running", "warn");
-        else wizErr(e);
+          }
+        },
+        onLost: clearSpin
       });
+    }).catch(function (e) {
+      if (e && e.status === 409) G.toast(e.error || "A sync is already running", "warn");
+      else wizErr(e);
+    });
   }
 
-  var _platTimer = null;
-
+  // ---- Configured Overview ----
   function loadPlatforms() {
     return G.api("GET", "/api/platforms").then(function (d) {
-      fillPlatforms(d); WIZ.plats = d.platforms || []; wizardCheck();
+      fillPlatforms(d);
+      WIZ.plats = d.platforms || [];
+      updateDashSub();
+      wizardCheck();
       clearTimeout(_platTimer);
-      if (d.refreshing) {
-        _platTimer = setTimeout(loadPlatforms, 1800);
-      }
-    }).catch(fillPlatErr);
+      if (d.refreshing) _platTimer = setTimeout(loadPlatforms, 1800);
+    }).catch(function (e) {
+      var host = document.getElementById("plats-body");
+      if (host) host.innerHTML = G.errorBox(e);
+    });
   }
 
   function refresh() {
@@ -294,27 +431,27 @@
       fillStatus(s);
       wizardCheck();
     }).catch(function (e) {
-      var s = document.getElementById("dash-sub");
-      if (s) s.textContent = G.apiError(e);
+      var sub = document.getElementById("dash-sub");
+      if (sub) sub.textContent = G.apiError(e);
     });
     loadPlatforms();
-    G.api("GET", "/api/history?n=40").then(fillLastRun).catch(function (e) {
+    G.api("GET", "/api/history?n=30").then(fillLastRun).catch(function (e) {
       fillLastRun({ error: e });
     });
-    G.api("GET", "/api/health").then(fillHealth).catch(fillHealthErr);
+    G.api("GET", "/api/health").then(fillHealth).catch(function (e) {
+      var h = document.getElementById("stat-hub");
+      if (h) h.innerHTML = '<div class="stat-k">Mirror hub</div><div class="stat-v muted">—</div><div class="stat-d bad">' + G.esc(G.apiError(e)) + "</div>";
+    });
     G.api("GET", "/api/routes").then(function (d) {
-      fillRoutes(d); WIZ.routes = d.routes || []; wizardCheck();
+      fillRoutes(d);
+      WIZ.routes = d.routes || [];
+      updateDashSub();
+      wizardCheck();
     }).catch(function () {});
-    G.api("GET", "/api/log?tail=60").then(fillLog).catch(function (e) {
+    G.api("GET", "/api/log?tail=25").then(fillLog).catch(function (e) {
       fillLog({ error: e });
     });
-    G.api("GET", "/api/settings").then(fillSettings).catch(function (e) {
-      fillSettings({ error: e });
-    });
   }
-
-  var lastStatus = null;
-  var lastSettings = null;
 
   function staleBanner(st, s) {
     var host = document.getElementById("stale-banner");
@@ -327,11 +464,11 @@
     if (needsTimer) {
       host.innerHTML =
         '<div class="banner warn">' +
-          '<span class="banner-icon" aria-hidden="true">!</span>' +
-          '<div class="banner-body"><strong>Schedule is set to ' + G.esc(s.schedule) + '</strong> but no timer is installed yet.' +
+          '<span class="banner-icon" aria-hidden="true">' + G.I.alert + '</span>' +
+          '<div class="banner-body"><strong>Schedule is set to ' + G.esc(s.schedule) + '</strong>, but no background timer is installed yet.' +
             '<div class="banner-actions">' +
-              '<button class="btn primary" id="dash-install-timer" type="button">Install timer</button>' +
-              '<button class="btn" id="stale-sync" type="button">Sync now</button>' +
+              '<button class="btn primary sm" id="dash-install-timer" type="button">Install timer</button>' +
+              '<button class="btn sm" id="stale-sync" type="button">Sync now</button>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -343,259 +480,119 @@
               .then(function (d) {
                 G.toast(d.status || "Timer installed", d.ok ? "ok" : "warn");
                 G.refreshStatus();
-              }).catch(function (e) {
-                G.toast(G.apiError(e), "bad");
-              });
+              }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
           });
         });
       }
     } else {
       var every = st.every_hours;
-      var what = st.age_hours === null || st.age_hours === undefined
-        ? "Nothing has synced yet."
-        : "The last sync was " + G.ago(Math.round(st.age_hours * 3600)) + ".";
-      var span = every ? ("This is set to run every " + every + "h.") : "";
+      var what = (st.age_hours === null || st.age_hours === undefined)
+        ? "No sync has completed yet."
+        : "Last sync was " + G.ago(Math.round(st.age_hours * 3600)) + ".";
+      var span = every ? ("Expected every " + every + "h.") : "";
       host.innerHTML =
         '<div class="banner ' + (st.age_hours === null ? "bad" : "warn") + '">' +
-          '<span class="banner-icon" aria-hidden="true">!</span>' +
-          '<div class="banner-body"><strong>Sync is overdue.</strong> ' +
-            G.esc(what) + " " + G.esc(span) +
+          '<span class="banner-icon" aria-hidden="true">' + G.I.alert + '</span>' +
+          '<div class="banner-body"><strong>Sync is overdue.</strong> ' + G.esc(what + " " + span) +
             '<div class="banner-actions">' +
-              '<button class="btn primary" id="stale-sync" type="button">Sync now</button>' +
-              '<a class="btn" href="settings.html#scheduler">Check the scheduler</a>' +
-            "</div>" +
-          "</div>" +
-        "</div>";
+              '<button class="btn primary sm" id="stale-sync" type="button">Sync now</button>' +
+              '<a class="btn sm" href="settings.html">Check schedule</a>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
     }
     var b = document.getElementById("stale-sync");
     if (b) {
       b.addEventListener("click", function () {
         G.busy(b, function () { return G.startSync({ dry_run: false, force: false }); })
           .catch(function (e) {
-            if (e && e.status === 409) G.toast("a sync is already running", "warn");
+            if (e && e.status === 409) G.toast("A sync is already running", "warn");
             else G.toast(G.apiError(e), "bad");
           });
       });
     }
   }
 
+  function cleanSchedLabel(sched) {
+    return String(sched || "manual").replace(/,\s*next\s+.*$/i, "").trim();
+  }
+
+  function updateDashSub() {
+    var sub = document.getElementById("dash-sub");
+    if (!sub) return;
+    if (lastStatus && lastStatus.paused) {
+      sub.textContent = "Background sync is paused.";
+      return;
+    }
+    var bits = [];
+    if (WIZ.plats) {
+      var live = WIZ.plats.filter(function (p) { return p.enabled && p.ok; }).length;
+      bits.push(live + "/" + WIZ.plats.length + " sites online");
+    }
+    if (WIZ.routes) {
+      bits.push(WIZ.routes.length + " route" + (WIZ.routes.length === 1 ? "" : "s"));
+    }
+    sub.textContent = bits.length ? bits.join(" · ") : "Monitor sites, routes, and recent activity.";
+  }
+
   function fillStatus(s) {
     lastStatus = s;
     staleBanner(s.stale, s);
-    var sub = document.getElementById("dash-sub");
-    if (sub) {
-      sub.textContent = "Timer: " + s.schedule + ", next run " +
-        (s.next_run || "—") + " · scheduler: " + s.scheduler;
+    updateDashSub();
+    var card = document.getElementById("stat-sched");
+    if (card) {
+      var schedVal = s.paused ? "Paused" : (s.schedule || "off");
+      var schedCls = s.paused ? "warn" : "";
+      var schedText = cleanSchedLabel(s.scheduler);
+      var detail = s.next_run && schedText.indexOf(s.next_run) === -1
+        ? (s.next_run + " · " + schedText)
+        : (s.next_run || schedText);
+      card.innerHTML =
+        '<div class="stat-k">Next sync</div>' +
+        '<div class="stat-v ' + schedCls + '">' + G.esc(schedVal) + "</div>" +
+        '<div class="stat-d" title="' + G.esc(detail) + '">' + G.esc(detail) + "</div>";
     }
-    if (lastSettings) fillSettings(lastSettings);
-  }
-
-  function cleanPlatError(err) {
-    if (!err) return "unknown error";
-    var s = String(err);
-    if (/errno -2|name or service not known|getaddrinfo/i.test(s)) {
-      return "Can't reach host — check network or DNS";
-    }
-    if (/timed? out/i.test(s)) {
-      return "Connection timed out";
-    }
-    if (/401|403|bad credentials|rejected/i.test(s)) {
-      return "Authentication failed — check token";
-    }
-    if (s.indexOf("API failed:") === 0) {
-      return s.slice(11).trim();
-    }
-    return s;
-  }
-
-  function fillPlatforms(d) {
-    var host = document.getElementById("plats-body");
-    var rows = d.platforms || [];
-    var live = rows.filter(function (r) { return r.enabled && r.ok; }).length;
-    var totalRepos = rows.reduce(function (n, r) {
-      return n + (r.repo_count || 0);
-    }, 0);
-    var lbl = document.getElementById("plats-label");
-    if (lbl) lbl.textContent = "Platforms: " + rows.length + " sites, " + live +
-      " connected · " + totalRepos + " repos";
-    if (!rows.length) {
-      host.innerHTML = G.emptyState("No platforms", "Add one to start backing up.",
-        "platforms", '<a class="btn primary" href="platforms.html">Add platform →</a>');
-      return;
-    }
-    host.innerHTML = rows.map(function (r) {
-      var dot = !r.enabled ? "off" : (r.ok ? "" : "bad");
-      var right;
-      if (!r.enabled) {
-        right = '<span class="muted">disabled</span>';
-      } else if (r.ok) {
-        right = r.repo_count === null ? "?" : r.repo_count + " repos";
-      } else {
-        var cleanErr = cleanPlatError(r.info);
-        right = '<span class="bad" title="' + G.esc(r.info) + '">' + G.esc(cleanErr) + "</span>";
-      }
-      return '<div class="row"><span><i class="dot ' + dot + '"></i>' +
-        G.esc(r.name) + '</span><span class="mono muted">' + right + "</span>" +
-        // "which repos?" — expandable list, fetched once per platform
-        (r.ok && r.enabled
-          ? ' <button type="button" class="linkbtn muted u-fs12" data-repos="' + G.esc(r.name) +
-            '" aria-expanded="false" title="Show the repositories on this site">repos ▾</button>'
-          : "") + "</div>" +
-        '<div class="repo-list" data-repolist="' + G.esc(r.name) + '" hidden></div>';
-    }).join("");
-    host.querySelectorAll("[data-repos]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var name = btn.getAttribute("data-repos");
-        var row = btn.closest(".row");
-        var list = row ? row.nextElementSibling : null;
-        if (!list) return;
-        if (!list.hidden) {          // collapse
-          list.hidden = true;
-          btn.textContent = "repos ▾";
-          btn.setAttribute("aria-expanded", "false");
-          return;
-        }
-        if (list.dataset.loaded) {
-          list.hidden = false;
-          btn.textContent = "repos ▴";
-          btn.setAttribute("aria-expanded", "true");
-          return;
-        }
-        list.textContent = "loading…";
-        list.hidden = false;
-        btn.textContent = "repos ▴";
-        btn.setAttribute("aria-expanded", "true");
-        G.api("GET", "/api/repos?platform=" + encodeURIComponent(name))
-          .then(function (d) {
-            var repos = (d.repos || []).slice().sort(function (a, b) {
-              return a.name.localeCompare(b.name);
-            });
-            list.dataset.loaded = "1";
-            if (!repos.length) {
-              list.innerHTML = '<div class="muted">no repositories</div>';
-              return;
-            }
-            list.innerHTML = repos.map(function (x) {
-              // a local-folder platform has no hub mirror by design, so
-              // "not mirrored" read like a warning on every single repo
-              var state = x.mirrored ? "mirrored"
-                : (d.type === "local" ? "local folder" : "not mirrored");
-              return '<div class="r"><span>' + G.esc(x.name) + '</span><span class="' +
-                (x.mirrored ? "ok" : "muted") + '">' + state + "</span></div>";
-            }).join("");
-          })
-          .catch(function (e) {
-            list.innerHTML = G.errorBox(e);
-          });
-      });
-    });
-  }
-  function modeChip(mode) {
-    var full = mode === "full";
-    return '<span class="chip ' + (full ? "warn" : "ok") + '" title="' +
-      (full
-        ? "full = exact mirror. Pushes --mirror and prunes destination branches and tags that no longer exist on the source — destructive."
-        : "safe = never deletes or force-pushes. Targets keep branches and tags the source no longer has.") +
-      '">' + (full ? "full — prunes" : "safe — never deletes") + "</span>";
-  }
-
-  // "what is it doing right now?" — mode, schedule, next run and the rest of
-  // the effective settings, on the dashboard instead of buried in Settings
-  function fillSettings(d) {
-    lastSettings = d;
-    var host = document.getElementById("settings-body");
-    if (!host) return;
-    if (d.error) { host.innerHTML = G.errorBox(d.error); return; }
-    var st = d.settings || {};
-    var s = lastStatus || {};
-    var notify = st.notify || {};
-    var channels = notify.channels || [];
-    var sched = (st.schedules || {})[st.schedule] || st.schedule || "—";
-    var row = function (k, v) {
-      return "<dt>" + G.esc(k) + '</dt><dd class="mono">' + v + "</dd>";
-    };
-    host.innerHTML =
-      '<dl class="kv">' +
-      row("Sync mode", modeChip(st.mode) + ' <span class="muted">' +
-          (st.mode === "full"
-            ? "destinations are pruned to match the source"
-            : "destinations are never pruned or force-pushed") + "</span>") +
-      row("State", s.paused
-          ? '<span class="chip paused">paused — nothing will run</span>'
-          : '<span class="chip ok">running on schedule</span>') +
-      row("Schedule", G.esc(sched) + ' <span class="muted">next run ' +
-          G.esc(s.next_run || "—") + "</span>") +
-      row("Scheduler", G.esc(s.scheduler || st.scheduler || "—")) +
-      row("Workers / forks", G.esc(st.workers) + " · forks " +
-          (st.include_forks ? "included" : "excluded") +
-          " · pace " + (st.pace || 0) + "s") +
-      row("Mesh conflicts", (st.mesh_conflict || "skip") === "skip"
-          ? 'skip <span class="muted">(only diverged branches left alone)</span>'
-          : G.esc(st.mesh_conflict || "skip")) +
-      row("Notify", channels.length
-          ? G.esc(channels.join(" + ")) + " on " + G.esc(notify.on)
-          : '<span class="muted">not set</span>') +
-      row("Config", '<span class="muted">' + G.esc((st.paths || {}).config) +
-          "</span>") +
-      row("Mirror hub", '<span class="muted">' + G.esc((st.paths || {}).mirror) +
-          "</span>") +
-      row("Log file", '<span class="muted">' + G.esc((st.paths || {}).log) +
-          "</span>") +
-      row("Version", G.esc(st.version || s.version || "—")) +
-      "</dl>" +
-      '<p class="muted u-fs125 u-mt12">' +
-      "Change these on the <a href=\"settings.html\">Settings</a> page, " +
-      "or from the terminal: <code>gitsync options</code>.</p>";
-  }
-
-  function fillPlatErr(e) {
-    document.getElementById("plats-body").innerHTML = G.errorBox(e);
   }
 
   function fillLastRun(d) {
-    var host = document.getElementById("lastrun-body");
-    if (d.error) { host.innerHTML = G.errorBox(d.error); return; }
+    var card = document.getElementById("stat-lastrun");
+    if (!card) return;
+    if (d.error) {
+      card.innerHTML = '<div class="stat-k">Last run</div><div class="stat-v bad">Error</div><div class="stat-d">' + G.esc(G.apiError(d.error)) + "</div>";
+      return;
+    }
     var recs = d.records || [];
     var last = recs[recs.length - 1];
     if (!last) {
-      host.innerHTML = '<div class="big muted">—</div>' +
-        '<div class="muted u-mt6">no runs yet</div>';
+      card.innerHTML = '<div class="stat-k">Last run</div><div class="stat-v muted">—</div><div class="stat-d">No runs recorded yet</div>';
       return;
     }
     var bad = (last.failed || 0) + (last.partial || 0);
-    var retryBtn = (last.failed && last.failed > 0)
-      ? '<button class="btn sm warn u-mt8" id="btn-retry-failed">Retry ' + last.failed + ' failed repo(s)</button>'
-      : "";
-    var head, subline;
+    var valHtml, detailHtml;
     if (!last.dry_run && last.skipped && !last.repos && !bad) {
-      // the timer fired but no route was due (schedules are hourly/daily):
-      // "0 OK of 0" read like a failed run instead of a no-op
-      head = '<div class="big muted">skipped</div>';
-      subline = "the timer ran — no route was due yet";
+      valHtml = '<div class="stat-v muted">Idle</div>';
+      detailHtml = "Timer checked · no route due";
     } else if (last.dry_run) {
-      var wc = (last.would_change === null || last.would_change === undefined)
-        ? (last.ok || 0) : last.would_change;
-      head = '<div class="big">' + wc + " would change</div>";
-      subline = "dry run — " + (last.ok || 0) + " of " + (last.repos || 0) +
-        " already in sync, in " + (last.elapsed_sec === null || last.elapsed_sec === undefined ? "?" : last.elapsed_sec) + "s";
+      var wc = (last.would_change === null || last.would_change === undefined) ? (last.ok || 0) : last.would_change;
+      valHtml = '<div class="stat-v">' + wc + " to update</div>";
+      detailHtml = "Dry run · " + (last.repos || 0) + " repos in " + (last.elapsed_sec ?? "?") + "s";
     } else {
-      head = '<div class="big ' + (bad ? "bad" : "ok") + '">' + (last.ok || 0) + " OK</div>";
-      subline = (last.failed || 0) + " failed" +
-        (last.partial ? ", " + last.partial + " partial" : "") + " of " +
-        (last.repos || 0) + ", in " + (last.elapsed_sec === null || last.elapsed_sec === undefined ? "?" : last.elapsed_sec) + "s";
+      valHtml = '<div class="stat-v ' + (bad ? "bad" : "ok") + '">' + (last.ok || 0) + " OK</div>";
+      detailHtml = (last.failed || 0) + " failed" +
+        (last.partial ? ", " + last.partial + " partial" : "") +
+        " of " + (last.repos || 0) + " · " + G.agoIso(last.finished_at);
     }
-    host.innerHTML =
-      head +
-      '<div class="muted u-mt6">' + subline + "</div>" +
-      retryBtn +
-      '<div class="mono spark">' + G.esc(G.spark(d.spark || [])) + "</div>" +
-      '<div class="muted u-fs12">last ' + (d.spark || []).length + " runs</div>";
+    var retryBtn = (last.failed && last.failed > 0)
+      ? ' <button class="btn sm warn" id="btn-retry-failed" type="button">Retry ' + last.failed + "</button>"
+      : "";
+    card.innerHTML = '<div class="stat-k">Last run</div>' + valHtml +
+      '<div class="stat-d"><span>' + G.esc(detailHtml) + "</span>" + retryBtn + "</div>";
     var btn = document.getElementById("btn-retry-failed");
     if (btn) {
       btn.addEventListener("click", function () {
         G.busy(btn, function () {
           return G.startSync({ retry_failed: true }).then(function () {
-            G.toast("Retrying failed repos…");
+            G.toast("Retrying failed repositories…");
           }).catch(function (err) {
             if (err.status !== 409) G.toast(G.apiError(err), "bad");
           });
@@ -605,33 +602,110 @@
   }
 
   function fillHealth(d) {
-    var host = document.getElementById("health-body");
+    var hubCard = document.getElementById("stat-hub");
+    var tokCard = document.getElementById("stat-tokens");
     var disk = d.disk || {};
-    var hasUnknown = (d.tokens || []).some(function (t) { return t.level === "unknown"; });
-    var tokClass = d.token_bad ? "bad" : (hasUnknown ? "warn" : "ok");
     var diskPct = disk.pct;
-    var diskClass = diskPct === null ? "muted" : (diskPct >= 95 ? "bad" : (diskPct >= 85 ? "warn" : "muted"));
-    var diskAria = diskPct >= 95 ? ' role="alert" aria-label="Critical disk space"' : (diskPct >= 85 ? ' aria-label="Warning disk space"' : "");
-    var rows = (d.tokens || []).map(function (t) {
-      var cls = (t.level === "expired" || t.level === "critical") ? "bad"
-        : (t.level === "warning" || t.level === "unknown" ? "warn" : "muted");
-      var detail = t.days_left === null || t.days_left === undefined
-        ? "" : (t.days_left < 0 ? "expired " + (-t.days_left) + "d ago"
-                                : t.days_left + "d left");
-      return '<div class="row u-py1"><span class="mono">' +
-        G.esc(t.platform) + '</span><span class="' + cls + ' u-fs12">' +
-        G.esc(detail || t.note || t.level) + "</span></div>";
-    }).join("");
-    host.innerHTML =
-      '<div class="mono u-lh19">hub size <span class="muted">' +
-      G.esc(d.disk_human.size) + '</span> · mirrors <span class="muted">' +
-      (disk.mirrors || 0) + '</span> · disk <span class="' + diskClass + '"' + diskAria + '>' +
-      G.esc(diskPct === null ? "—" : diskPct + "% full") + "</span><br>" +
-      'tokens <span class="' + tokClass + '">' + G.esc(d.token_summary) + "</span></div>" +
-      (rows ? '<div class="mt u-fs125">' + rows + "</div>" : "");
+    var diskCls = diskPct === null ? "muted" : (diskPct >= 95 ? "bad" : (diskPct >= 85 ? "warn" : ""));
+    if (hubCard) {
+      hubCard.innerHTML =
+        '<div class="stat-k">Mirror hub</div>' +
+        '<div class="stat-v">' + (disk.mirrors || 0) + ' <span class="muted u-fs13">mirrors</span></div>' +
+        '<div class="stat-d"><span>' + G.esc((d.disk_human && d.disk_human.size) || "0B") +
+          '</span> · <span class="' + diskCls + '">' +
+          G.esc(diskPct === null ? "—" : diskPct + "% disk used") + "</span></div>";
+    }
+    if (tokCard) {
+      var badToks = (d.tokens || []).filter(function (t) {
+        return t.level === "expired" || t.level === "critical" || t.level === "warning";
+      });
+      var tokCls = d.token_bad ? "bad" : (badToks.length ? "warn" : "ok");
+      tokCard.innerHTML =
+        '<div class="stat-k">Token health</div>' +
+        '<div class="stat-v ' + tokCls + '">' + (d.token_bad ? "Needs fix" : (badToks.length ? badToks.length + " warning" : "Healthy")) + "</div>" +
+        '<div class="stat-d"><span class="truncate" title="' + G.esc(d.token_summary) + '">' +
+          G.esc(d.token_summary || "checked") + "</span></div>";
+    }
   }
-  function fillHealthErr(e) {
-    document.getElementById("health-body").innerHTML = G.errorBox(e);
+
+  function fillPlatforms(d) {
+    var host = document.getElementById("plats-body");
+    var lbl = document.getElementById("plats-label");
+    if (!host) return;
+    var rows = d.platforms || [];
+    var live = rows.filter(function (r) { return r.enabled && r.ok; }).length;
+    var totalRepos = rows.reduce(function (n, r) { return n + (r.repo_count || 0); }, 0);
+    if (lbl) {
+      lbl.innerHTML = '<span>Sites · ' + live + "/" + rows.length + " connected · " + totalRepos + ' repos</span>' +
+        '<a href="platforms.html" class="u-notransform">Manage →</a>';
+    }
+    if (!rows.length) {
+      host.innerHTML = G.emptyState("No platforms", "Add a site to start backing up.",
+        "platforms", '<a class="btn primary sm" href="platforms.html">Add platform</a>');
+      return;
+    }
+    host.innerHTML = rows.map(function (r, idx) {
+      var dot = !r.enabled ? "off" : (r.ok ? "" : "bad");
+      var right;
+      if (!r.enabled) {
+        right = '<span class="muted">disabled</span>';
+      } else if (r.ok) {
+        right = (r.repo_count === null ? "?" : r.repo_count + " repos") +
+          ' <button type="button" class="linkbtn muted u-fs12" data-repos="' + G.esc(r.name) +
+          '" aria-expanded="false">browse ▾</button>';
+      } else {
+        right = '<span class="bad" title="' + G.esc(r.info) + '">' + G.esc(G.cleanError(r.info)) + "</span>" +
+          ' <button type="button" class="linkbtn u-fs12" data-err="' + idx + '">details</button>';
+      }
+      return '<div class="row u-py2">' +
+        '<span class="u-row8"><i class="dot ' + dot + '"></i><strong>' + G.esc(r.name) +
+          '</strong> <span class="badge muted">' + G.esc(r.type) + "</span></span>" +
+        '<span class="mono u-fs12">' + right + "</span>" +
+        "</div>" +
+        '<div class="repo-list" data-repolist="' + G.esc(r.name) + '" hidden></div>';
+    }).join("");
+
+    host.querySelectorAll("[data-err]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var r = rows[parseInt(btn.getAttribute("data-err"), 10)];
+        if (!r) return;
+        G.modalConfirm({
+          title: r.name + " connection error",
+          message: r.info || "Unknown connection error.",
+          confirmText: "Open Platforms",
+          cancelText: "Close",
+          danger: false
+        }).then(function (go) { if (go) location.href = "platforms.html"; });
+      });
+    });
+
+    host.querySelectorAll("[data-repos]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var name = btn.getAttribute("data-repos");
+        var row = btn.closest(".row");
+        var list = row ? row.nextElementSibling : null;
+        if (!list) return;
+        if (!list.hidden) {
+          list.hidden = true; btn.textContent = "browse ▾"; btn.setAttribute("aria-expanded", "false"); return;
+        }
+        if (list.dataset.loaded) {
+          list.hidden = false; btn.textContent = "browse ▴"; btn.setAttribute("aria-expanded", "true"); return;
+        }
+        list.textContent = "loading…";
+        list.hidden = false; btn.textContent = "browse ▴"; btn.setAttribute("aria-expanded", "true");
+        G.api("GET", "/api/repos?platform=" + encodeURIComponent(name)).then(function (res) {
+          var repos = (res.repos || []).slice(0, 40);
+          list.dataset.loaded = "1";
+          if (!repos.length) { list.innerHTML = '<div class="muted">No repositories</div>'; return; }
+          list.innerHTML = repos.map(function (x) {
+            var state = x.mirrored ? "mirrored" : (res.type === "local" ? "local" : "not mirrored");
+            return '<div class="r"><span>' + G.esc(x.name) + '</span><span class="' +
+              (x.mirrored ? "ok" : "muted") + '">' + state + "</span></div>";
+          }).join("") +
+          (res.repos.length > 40 ? '<div class="muted u-mt4"><a href="repos.html">View all ' + res.repos.length + ' in Repositories →</a></div>' : "");
+        }).catch(function (e) { list.innerHTML = G.errorBox(e); });
+      });
+    });
   }
 
   function fillRoutes(d) {
@@ -639,91 +713,110 @@
     if (!host) return;
     var rows = d.routes || [];
     if (!rows.length) {
-      host.innerHTML = '<div class="muted">No routes configured yet. <a href="routes.html">Create route →</a></div>';
+      host.innerHTML = G.emptyState("No routes yet", "Create a route to connect a source and target.",
+        "routes", '<a class="btn primary sm" href="routes.html">Create route</a>');
       return;
     }
     host.innerHTML = rows.map(function (r) {
-      // r.mode is the route's OVERRIDE and is null when the route inherits
-      // the global setting — printing that as "safe" told the operator a
-      // force-pushing, pruning route was harmless. effective_mode is what
-      // the engine will actually use.
       var mode = r.effective_mode || r.mode || "safe";
-      var badge = '<span class="chip ' + (mode === "full" ? "warn" : "") + '" title="' +
-        (mode === "full"
-          ? "full: prunes destination branches and tags that no longer exist on the source"
-          : "safe: never deletes or force-pushes on destinations") +
-        '">mode: ' + G.esc(mode) + (r.mode ? "" : " (inherited)") + "</span>";
-      var state = !r.enabled ? '<span class="chip paused">paused</span>' : '<span class="chip">active</span>';
-      return '<div class="row u-py4"><span><strong>' + G.esc(r.name) + '</strong> (' +
-        G.esc(r.source) + ' → ' + G.esc(r.targets.join(", ")) + ')</span><span>' + badge + ' ' + state + '</span></div>';
+      var arrow = r.direction === "mesh" ? "⇄" : "→";
+      var lastSt = r.last_result && r.last_result.status;
+      var lastChip = lastSt
+        ? '<span class="badge ' + (lastSt === "ok" ? "ok" : lastSt === "partial" ? "warn" : "bad") + '">' + G.esc(lastSt) + "</span>"
+        : "";
+      return '<div class="row u-py2">' +
+        '<div class="u-col4">' +
+          '<div class="u-row6">' +
+            '<strong>' + G.esc(r.name) + '</strong>' +
+            '<span class="mono muted u-fs12">' + G.esc(r.source) + " " + arrow + " " + G.esc(r.targets.join(", ")) + "</span>" +
+          "</div>" +
+          '<div class="u-row6">' +
+            '<span class="badge ' + (mode === "full" ? "warn" : "muted") + '">' + G.esc(mode) + "</span>" +
+            '<span class="badge muted">' + G.esc(r.effective_schedule) + "</span>" +
+            (!r.enabled ? '<span class="badge warn">paused</span>' : lastChip) +
+          "</div>" +
+        "</div>" +
+        '<div class="actions">' +
+          '<button class="btn sm" data-r-dry="' + G.esc(r.name) + '" type="button">Dry run</button>' +
+          '<button class="btn sm primary" data-r-run="' + G.esc(r.name) + '" type="button">Run</button>' +
+        "</div></div>";
     }).join("");
-    host.innerHTML += '<p class="muted u-fs125 u-mt10">' +
-      "<strong>safe</strong> never deletes or force-pushes — destinations keep " +
-      "branches and tags the source no longer has. <strong>full</strong> is an " +
-      "exact mirror and prunes what the source dropped (destructive).</p>";
+
+    host.querySelectorAll("[data-r-run], [data-r-dry]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var dry = btn.hasAttribute("data-r-dry");
+        var rname = btn.getAttribute(dry ? "data-r-dry" : "data-r-run");
+        G.busy(btn, function () {
+          return G.startSync({ route: rname, dry_run: dry }).then(function () {
+            G.toast((dry ? "Dry run" : "Sync") + " started for " + rname, "ok");
+          }).catch(function (e) {
+            if (e && e.status === 409) G.toast("A sync is already running", "warn");
+          });
+        });
+      });
+    });
   }
 
   function fillLog(d) {
     var host = document.getElementById("logtail");
+    if (!host) return;
     if (d.error) { host.innerHTML = G.errorBox(d.error); return; }
-    var lines = d.lines || [];
+    var lines = (d.lines || []).slice(-18);
     if (!lines.length) {
-      host.innerHTML = '<div class="empty">no log lines yet</div>';
+      host.innerHTML = '<div class="muted">No log lines recorded yet.</div>';
       return;
     }
-    host.innerHTML = lines.map(function (l) {
-      return lineHtml(l, G.stateClass(l));
-    }).join("");
+    host.innerHTML = lines.map(function (l) { return lineHtml(l, G.stateClass(l)); }).join("");
   }
 
   G.mount("dashboard", function (main) {
     main.innerHTML =
-      G.bar("Dashboard", "…", "", "dash-sub") +
-      // filled by fillStatus(); a silent install (Docker with no scheduler,
-      // a timer that was never installed) otherwise looks perfectly healthy
+      '<div class="bar ws-bar">' +
+        '<div class="ws-left"><h1>Overview</h1><span class="muted u-fs125" id="dash-sub">Connecting…</span></div>' +
+        '<div class="actions"><button class="btn sm" id="open-wizard-btn" type="button">' + G.I.plus + '<span>Setup / Quick add</span></button></div>' +
+      '</div>' +
       '<div id="stale-banner" hidden></div>' +
       '<section class="card hide" id="sync-card">' +
-        '<p class="label">Syncing Now</p>' +
+        '<p class="label">Sync in progress</p>' +
         '<div class="row u-mb8">' +
-          '<span class="mono" id="sync-label">starting…</span>' +
-          '<span class="muted" id="sync-pct">0%</span></div>' +
+          '<span class="mono" id="sync-label">Starting…</span>' +
+          '<span class="muted" id="sync-pct">0%</span>' +
+        '</div>' +
         '<div class="progress"><span id="sync-fill" class="u-w0"></span></div>' +
-      "</section>" +
-      '<div id="wizard-host"></div>' +
-      '<div class="grid">' +
-        '<section class="card"><p class="label" id="plats-label">Platforms</p>' +
-          '<div class="stack" id="plats-body">' + G.loading() + "</div></section>" +
-        '<section class="card"><p class="label" id="lastrun-label">Last Run</p>' +
-          '<div id="lastrun-body">' + G.loading() + "</div></section>" +
-        '<section class="card"><p class="label">Disk &amp; Health</p>' +
-          '<div id="health-body">' + G.loading() + "</div></section>" +
-      "</div>" +
-      '<section class="card" id="settings-card"><p class="label">Current Settings ' +
-        '<a href="settings.html" class="u-notransform">Change →</a></p>' +
-        '<div id="settings-body">' + G.loading() + "</div></section>" +
-      '<section class="card" id="routes-card"><p class="label">Routes Status ' +
-        '<a href="routes.html" class="u-notransform">Manage routes →</a></p>' +
-        '<div class="stack" id="routes-body">' + G.loading() + "</div></section>" +
-      '<section class="card" id="log-card"><p class="label">Log ' +
-        '<a href="log.html" class="u-notransform">View full log →</a></p>' +
-        '<div class="mono log" id="logtail" tabindex="0" role="region" aria-label="Log output">' + G.loading() + "</div></section>" +
-      '<section class="card" id="ref-card"><p class="label">Quick reference</p>' +
-        '<div class="mono u-lh19">' +
-        '<div class="qr"><span class="c">gitsync sync</span><span class="d">— sync every enabled route now</span></div>' +
-        '<div class="qr"><span class="c">gitsync sync --dry-run</span><span class="d">— show what would change, change nothing</span></div>' +
-        '<div class="qr"><span class="c">gitsync fix --dry-run</span><span class="d">— find drift without pushing</span></div>' +
-        '<div class="qr"><span class="c">gitsync doctor</span><span class="d">— check tokens, mirrors and routes</span></div>' +
-        '<div class="qr"><span class="c">gitsync tui</span><span class="d">— the terminal dashboard</span></div>' +
-        "</div>" +
-        '<p class="muted u-fs125 u-mt12">' +
-        "On this page: <b>Sync now</b> and <b>Dry run</b> are in the top bar, " +
-        "<b>Pause</b> suspends every run, and each panel has a minimise button.</p>" +
-      "</section>";
+      '</section>' +
+      '<div id="wizard-host" class="hide"></div>' +
+      '<div id="dash-configured" class="stack">' +
+        '<div class="stat-strip">' +
+          '<div class="stat-card" id="stat-lastrun"><div class="stat-k">Last run</div><div class="stat-v muted">—</div><div class="stat-d">Loading…</div></div>' +
+          '<div class="stat-card" id="stat-sched"><div class="stat-k">Next sync</div><div class="stat-v muted">—</div><div class="stat-d">Loading…</div></div>' +
+          '<div class="stat-card" id="stat-hub"><div class="stat-k">Mirror hub</div><div class="stat-v muted">—</div><div class="stat-d">Loading…</div></div>' +
+          '<div class="stat-card" id="stat-tokens"><div class="stat-k">Token health</div><div class="stat-v muted">—</div><div class="stat-d">Loading…</div></div>' +
+        '</div>' +
+        '<div class="split-2">' +
+          '<section class="card" id="plats-card">' +
+            '<p class="label" id="plats-label"><span>Sites</span><a href="platforms.html" class="u-notransform">Manage →</a></p>' +
+            '<div class="stack" id="plats-body">' + G.loading() + '</div>' +
+          '</section>' +
+          '<section class="card" id="routes-card">' +
+            '<p class="label"><span>Routes</span><a href="routes.html" class="u-notransform">Manage →</a></p>' +
+            '<div class="stack" id="routes-body">' + G.loading() + '</div>' +
+          '</section>' +
+        '</div>' +
+        '<section class="card" id="log-card">' +
+          '<p class="label"><span>Recent activity</span><a href="log.html" class="u-notransform">Full log &amp; history →</a></p>' +
+          '<div class="mono log" id="logtail" tabindex="0" role="region" aria-label="Recent log output">' + G.loading() + '</div>' +
+        '</section>' +
+      '</div>';
 
+    document.getElementById("open-wizard-btn").addEventListener("click", function () {
+      WIZ.forceShow = !WIZ.forceShow;
+      try { sessionStorage.removeItem("gs-wizard-off"); } catch (e) {}
+      wizardCheck();
+    });
 
     refresh();
     G.onSync(function (jobId) { attachSync(jobId); });
-    ["settings-card", "routes-card", "log-card", "ref-card"].forEach(function (id) {
+    ["routes-card", "log-card"].forEach(function (id) {
       G.collapsible(document.getElementById(id), id);
     });
   });

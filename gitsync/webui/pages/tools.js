@@ -1,209 +1,325 @@
-/* Tools — doctor, compare, fix, tokens, disk, gc, restore, mirror.
-   Each runs as a streamed job (same engine the CLI uses). */
+/* Maintenance & Recovery tab — Diagnostics, Storage/GC, Hub Restore, Config Backup,
+   and System actions using real platform/route dropdowns (no manual name typing). */
 (function () {
   var G = window.Gitsync;
 
-  function toolCard(id, title, desc, fieldsHtml, runLabel, btnClass) {
-    return '<section class="card"><div class="bar"><div>' +
-      '<span class="route-title">' + G.esc(title) + "</span>" +
-      '<div class="muted sub">' + G.esc(desc) + "</div></div>" +
-      '<div class="actions"><button class="btn' + (btnClass ? " " + btnClass : "") + '" data-run="' + id + '">' +
-      G.esc(runLabel || "Run") + "</button></div></div>" +
-      (fieldsHtml ? '<div class="tools-fields mt" data-fields="' + id + '">' + fieldsHtml + "</div>" : "") +
-      "</section>";
-  }
-  function f(label, inner, hint) { return G.field(label, inner, hint); }
+  function render(host) {
+    var plats = [];
+    var routes = [];
 
-  function render(main) {
-    main.innerHTML = G.bar("Tools", "Diagnostics and one-off actions — output streams live.") +
+    host.innerHTML =
       '<div class="grid">' +
-      toolCard("doctor", "Doctor", "Health check: config, platforms, tokens, routes, disk, scheduler.", "") +
-      toolCard("doctorfix", "Doctor — auto-repair", "Also remove broken mirror shells so the next sync re-clones.", "", "Run --fix") +
-      toolCard("compare", "Compare (drift)", "Check every repo's HEAD matches across a route. Read-only, can be slow.",
-        f("Route (blank = all)", '<input type="text" id="compare-route" name="route" placeholder="all…">')) +
-      toolCard("verify", "Verify backup", "Compare the hub against every target, branch by branch and tag by tag. Read-only — the one check that answers “is the backup really a backup?”, long before a restore is needed.",
-        f("Route (blank = all)", '<input type="text" id="verify-route" name="route" placeholder="all…">')) +
-      toolCard("fix", "Fix drift", "Detect divergence and re-sync the mismatched repos.",
-        f("Route (blank = all)", '<input type="text" id="fix-route" name="route" placeholder="all…">') +
-        '<div class="field"><label>Options</label>' +
-        '<label class="check"><input type="checkbox" id="fix-dry" name="fix_dry_run"> dry run (report only)</label></div>') +
-      toolCard("tokens", "Token health", "Check every credential for expiry / revocation.", "") +
-      toolCard("disk", "Disk usage", "Hub size, per-platform size, free space, orphans.",
-        f("Top N", '<input type="number" id="disk-top" name="top" value="10" min="0" inputmode="numeric">') +
-        '<div class="field"><label>Options</label><label class="check"><input type="checkbox" id="disk-orphans" name="list_orphans"> list orphans</label></div>') +
-      toolCard("gc", "Reclaim space", "reflog-expire + gc mirrors. Safe (reachable commits are kept). Takes the run lock.",
-        f("Idle older than (days)", '<input type="number" id="gc-older" name="older_than_days" value="0" min="0" inputmode="numeric">') +
-        '<div class="field"><label>Options</label><label class="check"><input type="checkbox" id="gc-agg" name="aggressive"> aggressive</label></div>') +
-      toolCard("restore", "Restore from hub", "Push every hub mirror back out — for when the source host is gone.",
-        f("To (required)", '<input type="text" id="restore-to" name="restore_to" placeholder="platform…">') +
-        f("Only repos", '<input type="text" id="restore-repos" name="restore_repos" placeholder="comma, blank = all…">') +
-        '<div class="field"><label>Options</label>' +
-        '<label class="check"><input type="checkbox" id="restore-dry" name="restore_dry_run"> dry run</label>' +
-        '<label class="check"><input type="checkbox" id="restore-prune" name="restore_prune"> prune (mode=full)</label>' +
-        '<label class="check"><input type="checkbox" id="restore-public" name="restore_public"> create public</label></div>') +
-      toolCard("mirror", "Mirror repos", "Sync one or more repos now.",
-        f("Repos", '<input type="text" id="mirror-repos" name="mirror_repos" placeholder="comma-separated…">') +
-        f("From", '<input type="text" id="mirror-from" name="mirror_from" placeholder="route source…">') +
-        f("To", '<input type="text" id="mirror-to" name="mirror_to" placeholder="all targets…">')) +
-      toolCard("update", "Update gitsync", "Pull the newest release and reinstall. The web UI keeps running the old code until it is restarted.", "") +
-      toolCard("uninstall", "Uninstall", "Remove the scheduler and the command. Config and mirrors are kept.", "", "Uninstall…", "danger") +
-      "</div>" +
-      '<section class="card hide" id="tool-out-card">' +
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Diagnostics</span></div>' +
+          '<p class="muted u-fs13">Run health checks on config, platforms, tokens, storage, and timers.</p>' +
+          '<div class="actions mt">' +
+            '<button class="btn sm primary" data-run="doctor" type="button">Doctor</button>' +
+            '<button class="btn sm" data-run="doctorfix" type="button">Doctor --fix</button>' +
+            '<button class="btn sm" data-run="tokens" type="button">Token health</button>' +
+          '</div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Verify &amp; Fix Drift</span></div>' +
+          '<div class="tools-fields mt">' +
+            G.field("Route scope", '<select id="m-route" name="route"></select>') +
+            '<label class="check"><input type="checkbox" id="m-fix-dry" checked> Dry run when fixing drift</label>' +
+          '</div>' +
+          '<div class="actions mt">' +
+            '<button class="btn sm" data-run="compare" type="button">Compare HEADs</button>' +
+            '<button class="btn sm" data-run="verify" type="button">Verify backup</button>' +
+            '<button class="btn sm warn" data-run="fix" type="button">Fix drift</button>' +
+          '</div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Mirror Hub Storage</span></div>' +
+          '<div class="form-grid mt">' +
+            G.field("Top N largest", '<input type="number" id="disk-top" value="10" min="0" inputmode="numeric">') +
+            G.field("GC idle days", '<input type="number" id="gc-older" value="0" min="0" inputmode="numeric">') +
+          '</div>' +
+          '<div class="u-row8 mb">' +
+            '<label class="check"><input type="checkbox" id="disk-orphans"> List orphans</label>' +
+            '<label class="check"><input type="checkbox" id="gc-agg"> Aggressive GC</label>' +
+          '</div>' +
+          '<div class="actions">' +
+            '<button class="btn sm" data-run="disk" type="button">Disk usage</button>' +
+            '<button class="btn sm" data-run="gc" type="button">Reclaim space (GC)</button>' +
+          '</div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Mirror Single Repos</span></div>' +
+          '<div class="tools-fields mt">' +
+            G.field("Repositories (comma-separated)", '<input type="text" id="mirror-repos" placeholder="e.g. gitsync,notes">') +
+            '<div class="form-grid">' +
+              G.field("From (optional)", '<select id="mirror-from"></select>') +
+              G.field("To (optional)", '<select id="mirror-to"></select>') +
+            '</div>' +
+          '</div>' +
+          '<div class="actions"><button class="btn sm primary" data-run="mirror" type="button">Mirror now</button></div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Restore from Hub</span></div>' +
+          '<p class="muted u-fs125">Push hub mirrors back out if a source host is lost. Always runs a dry-run preview first.</p>' +
+          '<div class="tools-fields mt">' +
+            G.field("Target platform", '<select id="restore-to"></select>') +
+            G.field("Only repos (optional)", '<input type="text" id="restore-repos" placeholder="Blank = all hub mirrors">') +
+            '<div class="u-row8">' +
+              '<label class="check"><input type="checkbox" id="restore-dry"> Preview only</label>' +
+              '<label class="check"><input type="checkbox" id="restore-prune"> Prune</label>' +
+              '<label class="check"><input type="checkbox" id="restore-public"> Create public</label>' +
+            '</div>' +
+          '</div>' +
+          '<div class="actions mt"><button class="btn sm warn" data-run="restore" type="button">Preview &amp; restore</button></div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="bar"><span class="route-title">Installation</span></div>' +
+          '<p class="muted u-fs13">Pull the newest release or remove the background scheduler and CLI link (config and mirrors stay).</p>' +
+          '<div class="actions mt">' +
+            '<button class="btn sm" data-run="update" type="button">Update gitsync</button>' +
+            '<button class="btn sm danger" data-run="uninstall" type="button">Uninstall…</button>' +
+          '</div>' +
+        '</section>' +
+      '</div>' +
+
+      '<section class="card hide mt" id="tool-out-card">' +
         '<div class="bar"><span class="route-title" id="tool-out-title">Output</span>' +
         '<span class="muted mono" id="tool-out-status"></span></div>' +
         '<div class="viewer mt" id="tool-out" role="log" aria-live="polite" tabindex="0" aria-label="Tool output"></div>' +
-      "</section>";
+      '</section>' +
 
-    main.querySelectorAll("button[data-run]").forEach(function (b) {
+      '<section class="card mt">' +
+        '<div class="bar"><span class="route-title">Configuration Backup &amp; Restore</span>' +
+        '<div class="actions"><button class="btn sm" id="export-config" type="button">' + G.I.download + '<span>Export JSON</span></button></div></div>' +
+        '<p class="muted u-fs125 mt">Exports omit credentials so backups stay safe. On import, existing credentials on this host are kept.</p>' +
+        '<div class="field mt">' +
+          '<label for="import-file">Load export file or paste JSON below</label>' +
+          '<input type="file" id="import-file" accept=".json,application/json">' +
+        '</div>' +
+        '<div class="field">' +
+          '<textarea id="import-config" rows="5" placeholder="Paste exported JSON here…"></textarea>' +
+        '</div>' +
+        '<div class="actions">' +
+          '<button class="btn sm primary" id="import-config-btn" type="button">Import config</button>' +
+          '<label class="check u-fs125"><input type="checkbox" id="import-replace"> Replace entire config</label>' +
+        '</div>' +
+        '<div class="u-hint mt" id="import-out"></div>' +
+      '</section>';
+
+    // Populate dropdowns from live config
+    Promise.all([
+      G.api("GET", "/api/platforms?probe=0").catch(function () { return { platforms: [] }; }),
+      G.api("GET", "/api/routes").catch(function () { return { routes: [] }; })
+    ]).then(function (res) {
+      plats = (res[0].platforms || []).filter(function (p) { return p.enabled; });
+      routes = res[1].routes || [];
+
+      var rSel = host.querySelector("#m-route");
+      if (rSel) {
+        rSel.innerHTML = '<option value="">All routes</option>' + routes.map(function (r) {
+          return '<option value="' + G.esc(r.name) + '">' + G.esc(r.name) + " (" + G.esc(r.source) + ")</option>";
+        }).join("");
+      }
+      var pOpts = plats.map(function (p) {
+        return '<option value="' + G.esc(p.name) + '">' + G.esc(p.name) + " (" + G.esc(p.type) + ")</option>";
+      }).join("");
+      var mf = host.querySelector("#mirror-from");
+      var mt = host.querySelector("#mirror-to");
+      var rt = host.querySelector("#restore-to");
+      if (mf) mf.innerHTML = '<option value="">Route default</option>' + pOpts;
+      if (mt) mt.innerHTML = '<option value="">All targets</option>' + pOpts;
+      if (rt) rt.innerHTML = plats.length
+        ? pOpts
+        : '<option value="">No enabled platforms</option>';
+    });
+
+    host.querySelectorAll("button[data-run]").forEach(function (b) {
       b.addEventListener("click", function () { G.busy(b, function () { return run(b.dataset.run); }); });
     });
-  }
 
-  function val(id) { var el = document.getElementById(id); return el ? el.value.trim() : ""; }
-  function checked(id) { var el = document.getElementById(id); return el ? el.checked : false; }
+    // Config export & import
+    host.querySelector("#export-config").addEventListener("click", function () {
+      var btn = this;
+      G.busy(btn, function () {
+        return fetch("api/config/export", { credentials: "same-origin" }).then(function (r) {
+          if (!r.ok) throw new Error("Export failed (" + r.status + ")");
+          return r.blob();
+        }).then(function (b) {
+          var u = URL.createObjectURL(b), a = document.createElement("a");
+          a.href = u; a.download = "gitsync-config.json";
+          document.body.appendChild(a); a.click(); a.remove();
+          URL.revokeObjectURL(u);
+          G.toast("Config exported (credentials redacted)", "ok");
+        }).catch(function (e) { G.toast(String(e.message || e), "bad"); });
+      });
+    });
 
-  function run(kind) {
-    var body = {}, label = kind;
-    function handleErr(e) {
-      if (e && e.status === 409) G.toast(e.error || "another job is running", "warn");
-      else G.toast(G.apiError(e), "bad");
-    }
-    if (kind === "doctor") { body = {}; label = "doctor"; }
-    else if (kind === "doctorfix") { body = { fix: true }; label = "doctor --fix"; }
-    else if (kind === "compare") { body = { route: val("compare-route") }; label = "compare"; }
-    else if (kind === "verify") { body = { route: val("verify-route") }; label = "verify"; }
-    else if (kind === "fix") {
-      body = { route: val("fix-route") };
-      if (checked("fix-dry")) { body.dry_run = true; label = "fix --dry-run"; }
-    }
-    else if (kind === "tokens") { body = {}; label = "tokens"; }
-    else if (kind === "disk") { body = { top: val("disk-top"), orphans: checked("disk-orphans") }; label = "disk"; }
-    else if (kind === "gc") {
-      return G.modalConfirm({
-        title: "Reclaim mirror space",
-        message: "gc rewrites mirrors to reclaim space. Safe (reachable commits are kept), but can take several minutes. Continue?",
-        confirmText: "Run gc",
-        danger: false
+    host.querySelector("#import-file").addEventListener("change", function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        host.querySelector("#import-config").value = String(reader.result || "");
+      };
+      reader.readAsText(file);
+    });
+
+    host.querySelector("#import-config-btn").addEventListener("click", function () {
+      var btn = this;
+      var out = host.querySelector("#import-out");
+      var text = host.querySelector("#import-config").value;
+      if (!text.trim()) { G.toast("Select a file or paste exported JSON first", "warn"); return; }
+      var replacing = host.querySelector("#import-replace").checked;
+      G.modalConfirm({
+        title: replacing ? "Replace entire config?" : "Import config",
+        message: replacing
+          ? "Replaces the entire config with the pasted export. Stored credentials on this host are kept when matched."
+          : "Merges the pasted config into this installation. Stored credentials are kept.",
+        confirmText: replacing ? "Replace config" : "Import",
+        danger: replacing
       }).then(function (ok) {
         if (!ok) return;
-        body = { older_than: val("gc-older"), aggressive: checked("gc-agg"), kind: kind };
-        return G.api("POST", "/api/jobs", body).then(function (r) {
-          showOut("gc", r.job_id);
-        }).catch(handleErr);
-      });
-    } else if (kind === "restore") {
-      // Restore is the one tool that can overwrite every target at once, so
-      // it now previews first: run the dry-run, stream it, and only then ask
-      // for the typed confirmation. The preview is not optional — a checkbox
-      // you forget to tick was the only thing standing between a click and a
-      // push of ~every mirror.
-      if (!val("restore-to")) return G.toast("restore needs a target platform", "warn");
-      body = { to: val("restore-to"), repos: val("restore-repos"),
-               prune: checked("restore-prune"),
-               public: checked("restore-public") };
-      var to = val("restore-to");
-      var sendRestore = function (dry, done) {
-        var b2 = { to: body.to, repos: body.repos, prune: body.prune,
-                   public: body.public, dry_run: dry, kind: "restore" };
-        var lbl = "restore → " + to + (dry ? " (preview)" : "");
-        return G.api("POST", "/api/jobs", b2).then(function (r) {
-          showOut(lbl, r.job_id, done);
-          return r;
-        }).catch(handleErr);
-      };
-      if (checked("restore-dry")) return sendRestore(true);
-      return sendRestore(true, function (d) {
-        if (d.exit !== 0) {
-          G.toast("preview failed — nothing was restored", "bad");
-          return;
-        }
-        G.modalConfirm({
-          title: "Restore from hub",
-          message: "The preview above is what restore will push to " + to +
-            ". Type restore to confirm; nothing has been changed yet.",
-          prompt: "restore",
-          confirmText: "Restore mirrors",
-          danger: true
-        }).then(function (ok) {
-          if (ok) return sendRestore(false);
+        out.textContent = "Importing…";
+        G.busy(btn, function () {
+          return G.api("POST", "/api/config/import", { config: text, replace: replacing })
+            .then(function (r) {
+              var s = r.summary || {};
+              var bits = ["Imported " + (s.platforms || 0) + " platform(s), " + (s.routes || 0) + " route(s)"];
+              if ((s.kept_secrets || []).length) bits.push((s.kept_secrets || []).length + " credential(s) kept");
+              if ((s.needs_token || []).length) bits.push("needs token: " + (s.needs_token || []).join(", "));
+              out.textContent = bits.join(" · ");
+              G.toast("Config imported", "ok");
+            }).catch(function (e) {
+              out.textContent = "";
+              G.toast(G.apiError(e), "bad");
+            });
         });
       });
-    } else if (kind === "mirror") {
-      if (!val("mirror-repos")) return G.toast("mirror needs repo names", "warn");
-      body = { repos: val("mirror-repos"), src: val("mirror-from"), to: val("mirror-to") };
-      label = "mirror " + val("mirror-repos");
-    } else if (kind === "update") {
-      return G.modalConfirm({
-        title: "Update gitsync",
-        message: "This pulls the newest release and reinstalls. The web UI you " +
-          "are looking at keeps running the old code until it is restarted " +
-          "(systemctl --user restart gitsync-web.service, or the TUI's Update).",
-        confirmText: "Update",
-        danger: false
-      }).then(function (ok) {
-        if (!ok) return;
-        body = { kind: kind };
-        return G.api("POST", "/api/jobs", body).then(function (r) {
-          showOut("update", r.job_id);
-        }).catch(handleErr);
-      });
-    } else if (kind === "uninstall") {
-      // the scheduler and the command go away; config and mirrors do not.
-      // Typed confirmation because the web UI is the thing being removed.
-      return G.modalConfirm({
-        title: "Uninstall gitsync",
-        message: "This removes the scheduler and the gitsync command. Your " +
-          "config and mirror hub are kept. This page will stop working. " +
-          "Type uninstall to confirm.",
-        prompt: "uninstall",
-        confirmText: "Uninstall",
-        danger: true
-      }).then(function (ok) {
-        if (!ok) return;
-        body = { kind: kind };
-        return G.api("POST", "/api/jobs", body).then(function (r) {
-          showOut("uninstall", r.job_id);
-        }).catch(handleErr);
-      });
-    }
-    body.kind = kind;
-    return G.api("POST", "/api/jobs", body).then(function (r) {
-      showOut(label, r.job_id);
-    }).catch(handleErr);
-  }
-
-  function showOut(label, jobId, done) {
-    document.getElementById("tool-out-card").classList.remove("hide");
-    document.getElementById("tool-out-title").textContent = label;
-    var lines = document.getElementById("tool-out");
-    var status = document.getElementById("tool-out-status");
-    lines.innerHTML = '<div class="muted" id="tool-out-spin"><span class="spinner"></span>running…</div>';
-    status.textContent = "running…";
-    function clearSpin() {
-      var sp = document.getElementById("tool-out-spin");
-      if (sp) sp.remove();
-    }
-    G.watchJob("/api/jobs/" + encodeURIComponent(jobId) + "/stream", {
-      onLine: function (line, cls) {
-        clearSpin();
-        var div = document.createElement("div");
-        div.className = cls; div.textContent = line;
-        lines.appendChild(div); lines.scrollTop = lines.scrollHeight;
-      },
-      onDone: function (d) {
-        clearSpin();
-        status.textContent = "done · exit " + d.exit + " · " + d.elapsed + "s";
-        G.toast(label + (d.exit === 0 ? " finished" : " finished (exit " + d.exit + ")"),
-          d.exit === 0 ? "ok" : "bad");
-        if (done) done(d);
-      },
-      onLost: function () {
-        clearSpin();
-        status.textContent = "connection lost";
-      }
     });
-    document.getElementById("tool-out-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    function val(id) { var el = host.querySelector("#" + id); return el ? el.value.trim() : ""; }
+    function checked(id) { var el = host.querySelector("#" + id); return el ? el.checked : false; }
+
+    function handleErr(e) {
+      if (e && e.status === 409) G.toast(e.error || "Another job is running", "warn");
+      else G.toast(G.apiError(e), "bad");
+    }
+
+    function run(kind) {
+      var body = {}, label = kind;
+      if (kind === "doctor") { body = {}; label = "doctor"; }
+      else if (kind === "doctorfix") { body = { fix: true }; label = "doctor --fix"; }
+      else if (kind === "tokens") { body = {}; label = "tokens"; }
+      else if (kind === "compare") { body = { route: val("m-route") }; label = "compare"; }
+      else if (kind === "verify") { body = { route: val("m-route") }; label = "verify"; }
+      else if (kind === "fix") {
+        body = { route: val("m-route") };
+        if (checked("m-fix-dry")) { body.dry_run = true; label = "fix --dry-run"; }
+      } else if (kind === "disk") {
+        body = { top: val("disk-top"), orphans: checked("disk-orphans") }; label = "disk";
+      } else if (kind === "gc") {
+        return G.modalConfirm({
+          title: "Reclaim mirror space",
+          message: "gc rewrites hub mirrors to reclaim disk space. Safe (reachable commits are kept), but can take several minutes.",
+          confirmText: "Run gc",
+          danger: false
+        }).then(function (ok) {
+          if (!ok) return;
+          return G.api("POST", "/api/jobs", {
+            kind: "gc", older_than: val("gc-older"), aggressive: checked("gc-agg")
+          }).then(function (r) { showOut("gc", r.job_id); }).catch(handleErr);
+        });
+      } else if (kind === "mirror") {
+        if (!val("mirror-repos")) { G.toast("Enter at least one repository name", "warn"); return Promise.resolve(); }
+        body = { repos: val("mirror-repos"), src: val("mirror-from"), to: val("mirror-to") };
+        label = "mirror " + val("mirror-repos");
+      } else if (kind === "restore") {
+        var to = val("restore-to");
+        if (!to) { G.toast("Select a target platform to restore to", "warn"); return Promise.resolve(); }
+        var sendRestore = function (dry, done) {
+          return G.api("POST", "/api/jobs", {
+            kind: "restore", to: to, repos: val("restore-repos"),
+            prune: checked("restore-prune"), public: checked("restore-public"), dry_run: dry
+          }).then(function (r) {
+            showOut("restore → " + to + (dry ? " (preview)" : ""), r.job_id, done);
+            return r;
+          }).catch(handleErr);
+        };
+        if (checked("restore-dry")) return sendRestore(true);
+        return sendRestore(true, function (d) {
+          if (d.exit !== 0) { G.toast("Preview failed — nothing restored", "bad"); return; }
+          G.modalConfirm({
+            title: "Restore from hub",
+            message: "The preview above is what restore will push to " + to + ". Type restore to confirm.",
+            prompt: "restore",
+            confirmText: "Restore mirrors",
+            danger: true
+          }).then(function (ok) { if (ok) return sendRestore(false); });
+        });
+      } else if (kind === "update") {
+        return G.modalConfirm({
+          title: "Update gitsync",
+          message: "Pulls the newest release and reinstalls. Restart the web service afterward to load the updated code.",
+          confirmText: "Update",
+          danger: false
+        }).then(function (ok) {
+          if (!ok) return;
+          return G.api("POST", "/api/jobs", { kind: "update" })
+            .then(function (r) { showOut("update", r.job_id); }).catch(handleErr);
+        });
+      } else if (kind === "uninstall") {
+        return G.modalConfirm({
+          title: "Uninstall gitsync",
+          message: "Removes the scheduler and CLI command. Config and mirror hub are kept. Type uninstall to confirm.",
+          prompt: "uninstall",
+          confirmText: "Uninstall",
+          danger: true
+        }).then(function (ok) {
+          if (!ok) return;
+          return G.api("POST", "/api/jobs", { kind: "uninstall" })
+            .then(function (r) { showOut("uninstall", r.job_id); }).catch(handleErr);
+        });
+      }
+      body.kind = kind;
+      return G.api("POST", "/api/jobs", body)
+        .then(function (r) { showOut(label, r.job_id); })
+        .catch(handleErr);
+    }
+
+    function showOut(label, jobId, done) {
+      var card = host.querySelector("#tool-out-card");
+      card.classList.remove("hide");
+      host.querySelector("#tool-out-title").textContent = label;
+      var lines = host.querySelector("#tool-out");
+      var status = host.querySelector("#tool-out-status");
+      lines.innerHTML = '<div class="muted" id="tool-out-spin"><span class="spinner"></span>Running…</div>';
+      status.textContent = "running…";
+      function clearSpin() {
+        var sp = host.querySelector("#tool-out-spin");
+        if (sp) sp.remove();
+      }
+      G.watchJob("/api/jobs/" + encodeURIComponent(jobId) + "/stream", {
+        onLine: function (line, cls) {
+          clearSpin();
+          var div = document.createElement("div");
+          div.className = cls; div.textContent = line;
+          lines.appendChild(div); lines.scrollTop = lines.scrollHeight;
+        },
+        onDone: function (d) {
+          clearSpin();
+          status.textContent = "done · exit " + d.exit + " · " + d.elapsed + "s";
+          G.toast(label + (d.exit === 0 ? " finished" : " finished (exit " + d.exit + ")"),
+            d.exit === 0 ? "ok" : "bad");
+          if (done) done(d);
+        },
+        onLost: function () { clearSpin(); status.textContent = "connection lost"; }
+      });
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }
 
-  G.mount("tools", render);
+  window.GitsyncToolsTab = { render: render };
 })();

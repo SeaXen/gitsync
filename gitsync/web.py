@@ -784,6 +784,147 @@ def _valid_local_path(path):
     return True
 
 
+def parse_repo_url(url):
+    """Parse an HTTPS/HTTP git repository URL into host, owner, repo, ptype."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("repository URL is required")
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise ValueError("invalid URL")
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("URL must start with http:// or https://")
+    if parts.username or parts.password:
+        raise ValueError("do not include credentials in the URL")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("URL is missing a host")
+    segs = [s for s in parts.path.split("/") if s]
+    if len(segs) < 2:
+        raise ValueError("URL must look like https://host/owner/repo")
+    repo = segs[-1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    owner = "/".join(segs[:-1])
+    if not repo or not owner or not re.match(r"^[A-Za-z0-9._-]{1,128}$", repo):
+        raise ValueError("invalid repository name in URL")
+    if ".." in segs:
+        raise ValueError("invalid path in URL")
+    if host == "github.com":
+        ptype = "github"
+    elif "gitlab" in host:
+        ptype = "gitlab"
+    elif host == "codeberg.org":
+        ptype = "forgejo"
+    elif "bitbucket" in host:
+        ptype = "bitbucket"
+    else:
+        ptype = "forgejo"
+    port_part = (":%d" % parts.port) if parts.port else ""
+    base_url = "%s://%s%s" % (parts.scheme, host, port_part)
+    return {
+        "scheme": parts.scheme,
+        "host": host,
+        "base_url": base_url,
+        "owner": owner,
+        "repo": repo,
+        "full_name": "%s/%s" % (owner, repo),
+        "ptype": ptype,
+    }
+
+
+_COMMIT_CACHE = {}
+_COMMIT_CACHE_LOCK = threading.Lock()
+
+
+def _mirror_commit_info(path):
+    """Return latest commit {sha, at, branch} from a bare mirror dir, or None values."""
+    empty = {"sha": None, "at": None, "branch": None}
+    if not path or not os.path.isdir(path):
+        return empty
+    try:
+        head_st = os.stat(os.path.join(path, "HEAD")).st_mtime_ns
+    except OSError:
+        head_st = 0
+    try:
+        packed_st = os.stat(os.path.join(path, "packed-refs")).st_mtime_ns
+    except OSError:
+        packed_st = 0
+    try:
+        dir_st = os.stat(os.path.join(path, "refs", "heads")).st_mtime_ns
+    except OSError:
+        dir_st = 0
+    key = (path, head_st, packed_st, dir_st)
+    with _COMMIT_CACHE_LOCK:
+        hit = _COMMIT_CACHE.get(key)
+        if hit is not None:
+            return dict(hit)
+    res = dict(empty)
+    try:
+        r_br = subprocess.run(
+            ["git", "-C", path, "symbolic-ref", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5)
+        if r_br.returncode == 0 and r_br.stdout.strip():
+            res["branch"] = r_br.stdout.strip()
+        r_log = subprocess.run(
+            ["git", "-C", path, "log", "-1", "--format=%h%x00%cI"],
+            capture_output=True, text=True, timeout=5)
+        line = (r_log.stdout or "").strip() if r_log.returncode == 0 else ""
+        if not line:
+            r_ref = subprocess.run(
+                ["git", "-C", path, "for-each-ref", "--count=1",
+                 "--sort=-committerdate",
+                 "--format=%(objectname:short)%00%(committerdate:iso-strict)%00%(refname:short)",
+                 "refs/heads"],
+                capture_output=True, text=True, timeout=5)
+            if r_ref.returncode == 0 and r_ref.stdout.strip():
+                parts = r_ref.stdout.strip().split("\x00")
+                if len(parts) >= 2:
+                    res["sha"] = parts[0] or None
+                    res["at"] = parts[1] or None
+                    if not res["branch"] and len(parts) >= 3:
+                        res["branch"] = parts[2] or None
+        else:
+            parts = line.split("\x00")
+            res["sha"] = parts[0] or None
+            if len(parts) >= 2:
+                res["at"] = parts[1] or None
+    except Exception:
+        pass
+    with _COMMIT_CACHE_LOCK:
+        if len(_COMMIT_CACHE) > 2048:
+            _COMMIT_CACHE.clear()
+        _COMMIT_CACHE[key] = dict(res)
+    return res
+
+
+def _archive_zip_bytes(path, repo_name):
+    """Build a ZIP archive of a bare mirror's HEAD (or newest branch)."""
+    if not path or not os.path.isdir(path) or not SYNC.mirror_is_valid(path):
+        raise _Http(404, "repository is not mirrored in the hub yet")
+    ref = "HEAD"
+    chk = subprocess.run(
+        ["git", "-C", path, "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True, text=True, timeout=5)
+    if chk.returncode != 0:
+        r_ref = subprocess.run(
+            ["git", "-C", path, "for-each-ref", "--count=1",
+             "--format=%(refname)", "refs/heads"],
+            capture_output=True, text=True, timeout=5)
+        cand = (r_ref.stdout or "").strip() if r_ref.returncode == 0 else ""
+        if not cand:
+            raise _Http(409, "repository has no commits to archive")
+        ref = cand
+    proc = subprocess.run(
+        ["git", "-C", path, "archive", "--format=zip",
+         "--prefix=%s/" % repo_name, ref],
+        capture_output=True, timeout=120)
+    if proc.returncode != 0 or not proc.stdout:
+        raise _Http(500, "could not create archive")
+    return proc.stdout
+
+
 # ---------------------------------------------------------------- public views
 
 def _token_state(p):
@@ -2195,6 +2336,7 @@ def h_repos(handler):
     forks = (qs.get("forks") or [None])[0] == "1"
     ptype = p.get("type")
     out = []
+    mirrored_paths = []
     for r in repos:
         if not forks and r.get("fork"):
             continue
@@ -2203,17 +2345,207 @@ def h_repos(handler):
         # mirrors live at mirrors/{type}/{hub_rel(id)}.git now, so a
         # name+".git" check against the hub root missed every current mirror
         try:
-            mirrored = os.path.isdir(SYNC.mirror_path(r, ptype))
+            mpath = SYNC.mirror_path(r, ptype)
+            mirrored = os.path.isdir(mpath)
         except Exception:
+            mpath = ""
             mirrored = False
-        out.append({"name": r["name"], "id": r.get("id") or r["name"],
-                    "private": bool(r.get("private")),
-                    "fork": bool(r.get("fork")), "mirrored": mirrored})
+        item = {"name": r["name"], "id": r.get("id") or r["name"],
+                "private": bool(r.get("private")),
+                "fork": bool(r.get("fork")),
+                "archived": bool(r.get("archived")),
+                "default_branch": r.get("default_branch") or "",
+                "mirrored": mirrored,
+                "last_commit": None,
+                "last_commit_at": None}
+        out.append(item)
+        if mirrored and mpath:
+            mirrored_paths.append((item, mpath))
+    if mirrored_paths:
+        def _fill_commit(pair):
+            item, mpath = pair
+            ci = _mirror_commit_info(mpath)
+            item["last_commit"] = ci.get("sha")
+            item["last_commit_at"] = ci.get("at")
+            if ci.get("branch") and not item["default_branch"]:
+                item["default_branch"] = ci["branch"]
+        with ThreadPoolExecutor(max_workers=min(8, len(mirrored_paths))) as ex:
+            list(ex.map(_fill_commit, mirrored_paths))
     out.sort(key=lambda r: r["name"].lower())
     # the platform type travels with the list: the dashboard prints "local
     # folder" instead of "not mirrored" for a local path, which has no hub
     # mirror by design
     handler._json({"platform": name, "type": ptype, "repos": out})
+
+
+def h_repo_archive(handler):
+    """Download a mirrored repository's HEAD snapshot as a .zip archive."""
+    cfg = C.load_config()
+    qs = handler._qs()
+    platform = (qs.get("platform") or [""])[0].strip()
+    repo = (qs.get("repo") or [""])[0].strip()
+    if not _valid_name(platform):
+        raise _Http(400, "invalid platform name")
+    if not repo or not re.match(r"^[A-Za-z0-9._-]{1,128}$", repo):
+        raise _Http(400, "invalid repository name")
+    p = C.platform(cfg, platform)
+    if not p:
+        raise _Http(404, "no such platform: %s" % platform)
+    ptype = p.get("type")
+    repo_obj = {"name": repo, "id": repo}
+    cache_key = "repos_list:%s:%s" % (platform, C.CONFIG_FILE)
+    with _cache_lock:
+        hit = _cache.get(cache_key)
+    if hit and hit[0]:
+        for cand in hit[0]:
+            if cand.get("name") == repo:
+                repo_obj = cand
+                break
+    mpath = SYNC.mirror_path(repo_obj, ptype)
+    if not _confined_path(mpath, C.MIRROR_DIR):
+        raise _Http(403, "forbidden mirror path")
+    data = _archive_zip_bytes(mpath, repo)
+    _audit("archive downloaded: %s/%s from %s"
+           % (platform, repo, handler._client_ip()))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Disposition",
+                        'attachment; filename="%s.zip"' % repo)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if not getattr(handler, "_head_only", False):
+        handler.wfile.write(data)
+
+
+def h_repo_quick_add(handler):
+    """Mirror a single repository by HTTPS URL (RepoHerder-style quick start)."""
+    b = handler._body()
+    try:
+        parsed = parse_repo_url(b.get("url"))
+    except ValueError as e:
+        raise _Http(400, str(e))
+    target_req = (b.get("target") or "").strip()
+    token = (b.get("token") or "").strip()
+    sync_now = b.get("sync_now", True)
+    if target_req and not _valid_name(target_req):
+        raise _Http(400, "invalid target platform name")
+
+    def do(cfg):
+        plats = cfg.setdefault("platforms", {})
+        src_name = None
+        for pname, pcfg in plats.items():
+            if pcfg.get("type") == "local":
+                continue
+            pu = (pcfg.get("url") or "").rstrip("/").lower()
+            p_host = urllib.parse.urlsplit(pu).hostname if pu else ""
+            if p_host == parsed["host"] and (pcfg.get("owner") or "").lower() == parsed["owner"].lower():
+                src_name = pname
+                if token and not pcfg.get("token"):
+                    pcfg["token"] = token
+                if not pcfg.get("enabled"):
+                    pcfg["enabled"] = True
+                break
+        if not src_name:
+            base_slug = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                               "%s-%s" % (parsed["host"].split(".")[0], parsed["owner"])).strip("-")[:48] or "src"
+            src_name = base_slug
+            idx = 2
+            while src_name in plats:
+                src_name = "%s-%d" % (base_slug[:40], idx)
+                idx += 1
+            spec = C.platform_template(
+                parsed["ptype"], src_name, url=parsed["base_url"],
+                token=token, owner=parsed["owner"])
+            spec["enabled"] = True
+            C.add_platform(cfg, src_name, spec)
+
+        tgt_name = target_req
+        if tgt_name:
+            if tgt_name == src_name:
+                raise _Http(400, "target cannot be the same as source")
+            tp = plats.get(tgt_name)
+            if not tp:
+                raise _Http(404, "unknown target platform: %s" % tgt_name)
+            if not tp.get("enabled"):
+                tp["enabled"] = True
+        else:
+            local_match = [n for n, p in plats.items()
+                           if p.get("type") == "local" and p.get("enabled") and p.get("path")]
+            if local_match:
+                tgt_name = local_match[0]
+            else:
+                tgt_name = "local-backups" if "local" in plats and plats["local"].get("path") else "local"
+                backup_dir = os.path.join(C.DATA_DIR, "local-backups")
+                os.makedirs(backup_dir, exist_ok=True)
+                if tgt_name in plats:
+                    plats[tgt_name]["enabled"] = True
+                    if not plats[tgt_name].get("path"):
+                        plats[tgt_name]["path"] = backup_dir
+                else:
+                    C.add_platform(cfg, tgt_name, C.platform_template(
+                        "local", tgt_name, path=backup_dir))
+
+        routes = cfg.setdefault("routes", [])
+        chosen = None
+        for r in routes:
+            if r.get("source") == src_name and tgt_name in (r.get("targets") or []):
+                chosen = r
+                break
+        if chosen is not None:
+            inc = chosen.get("include")
+            if isinstance(inc, list) and parsed["repo"] not in inc:
+                inc.append(parsed["repo"])
+        else:
+            rname = "quick-%s" % src_name
+            rname = re.sub(r"[^A-Za-z0-9._-]+", "-", rname)[:48]
+            base_r = rname
+            idx = 2
+            while any(r.get("name") == rname for r in routes):
+                rname = "%s-%d" % (base_r[:40], idx)
+                idx += 1
+            chosen = {
+                "name": rname,
+                "source": src_name,
+                "targets": [tgt_name],
+                "include": [parsed["repo"]],
+                "mode": "safe",
+                "enabled": True,
+            }
+            routes.append(chosen)
+        _audit("quick-add %s -> %s (route %s)"
+               % (parsed["full_name"], tgt_name, chosen["name"]))
+        return {"ok": True, "platform": src_name, "target": tgt_name,
+                "route": chosen["name"], "repo": parsed["repo"]}
+
+    payload, code = _locked(do)
+    if code != 200:
+        return handler._json(payload, code)
+    _redactor().reload()
+    _invalidate("platforms", "routes", "health")
+    _drop_compare_cache()
+    job_id = None
+    busy = False
+    if sync_now:
+        try:
+            job = start_job(
+                "sync",
+                [sys.executable, "-m", "gitsync", "sync",
+                 "--route", payload["route"],
+                 "--repos", payload["repo"], "--force"],
+                mutating=True)
+            if job is not None:
+                global _current_sync
+                _current_sync = job
+                job_id = job.id
+            else:
+                busy = True
+        except Exception:
+            pass
+    payload["job_id"] = job_id
+    payload["busy"] = busy
+    handler._json(payload, 201)
 
 
 def h_selection_file(handler):
@@ -2333,6 +2665,36 @@ def h_route_edit(handler, name):
                       if r.get("name") == name), None)
         if not route:
             raise _Http(404, "no such route")
+        if "targets" in b:
+            raw_t = b.get("targets") or []
+            if not isinstance(raw_t, list):
+                raise _Http(400, "targets must be a list")
+            targets = []
+            for t in raw_t:
+                ts = str(t or "").strip()
+                if not ts or not _valid_name(ts):
+                    raise _Http(400, "invalid target platform name")
+                if ts == route.get("source"):
+                    continue
+                if ts not in (cfg.get("platforms") or {}):
+                    raise _Http(400, "unknown target platform: %s" % ts)
+                if ts not in targets:
+                    targets.append(ts)
+            if not targets:
+                raise _Http(400, "a route needs at least one target")
+            route["targets"] = targets
+            if route.get("paused_targets"):
+                kept = [t for t in route["paused_targets"] if t in targets]
+                if kept:
+                    route["paused_targets"] = kept
+                else:
+                    route.pop("paused_targets", None)
+            if route.get("prune_repos"):
+                kept_p = [t for t in route["prune_repos"] if t in targets]
+                if kept_p:
+                    route["prune_repos"] = kept_p
+                else:
+                    route.pop("prune_repos", None)
         if b.get("clear_filters"):
             route.pop("include", None)
             route.pop("include_file", None)
@@ -2583,6 +2945,28 @@ def h_log(handler):
         lines = lines[-tail:] if tail > 0 else []
     handler._json({"lines": [_redactor().redact(l) for l in lines],
                    "total": total, "shown": len(lines)})
+
+
+def h_log_download(handler):
+    """Download the redacted gitsync log file."""
+    path = C.log_file()
+    lines = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [_redactor().redact(l.rstrip("\r\n")) for l in f]
+    except OSError:
+        lines = []
+    body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/plain; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Content-Disposition",
+                        'attachment; filename="gitsync.log"')
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if not getattr(handler, "_head_only", False):
+        handler.wfile.write(body)
 
 
 def h_history(handler):
@@ -3182,6 +3566,9 @@ ROUTES = [
     ("POST", re.compile(r"^/api/platforms/(?P<name>[^/]+)/toggle$"),
      lambda h, name: h_platform_toggle(h, name)),
     ("GET", re.compile(r"^/api/repos$"), lambda h: h_repos(h)),
+    ("GET", re.compile(r"^/api/repos/archive$"), lambda h: h_repo_archive(h)),
+    ("POST", re.compile(r"^/api/repos/quick-add$"),
+     lambda h: h_repo_quick_add(h)),
     ("POST", re.compile(r"^/api/repos/selection-file$"),
      lambda h: h_selection_file(h)),
     ("GET", re.compile(r"^/api/routes$"), lambda h: h_routes(h)),
@@ -3197,6 +3584,7 @@ ROUTES = [
     ("GET", re.compile(r"^/api/stars$"), lambda h: h_stars(h)),
     ("POST", re.compile(r"^/api/stars/copy$"), lambda h: h_stars_copy(h)),
     ("GET", re.compile(r"^/api/log$"), lambda h: h_log(h)),
+    ("GET", re.compile(r"^/api/log/download$"), lambda h: h_log_download(h)),
     ("GET", re.compile(r"^/api/history$"), lambda h: h_history(h)),
     ("GET", re.compile(r"^/api/settings$"), lambda h: h_settings_get(h)),
     ("PUT", re.compile(r"^/api/settings$"), lambda h: h_settings_put(h)),

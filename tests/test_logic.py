@@ -3625,7 +3625,7 @@ class TestWeb(unittest.TestCase):
         with open(os.path.join(os.path.dirname(W.__file__), "webui", "pages",
                                 "tools.js"), "r", encoding="utf-8") as f:
             src = f.read()
-        ids = _re.findall(r'toolCard\("(\w+)"', src)
+        ids = _re.findall(r'(?:toolCard\(|data-run=)"(\w+)"', src)
         self.assertTrue(ids)
         args = {"restore": {"to": "dst"}, "mirror": {"repos": "hello"}}
         for kind in ids:
@@ -6631,6 +6631,207 @@ class TestPerformanceOptimizations(unittest.TestCase):
                                      "all tokens healthy")
             finally:
                 C.DATA_DIR = old
+
+
+class TestDefaultBranchSwitch(unittest.TestCase):
+    """Switching a repo's default branch (e.g. master -> main) must not wedge
+    full-mode mirror/prune syncs."""
+
+    def test_default_branch_delete_error_detection(self):
+        self.assertTrue(SY._default_branch_delete_error(
+            "remote: GitLab: The default branch of a project cannot be deleted."))
+        self.assertTrue(SY._default_branch_delete_error(
+            "remote: Forgejo: branch master is the default branch and cannot be deleted"))
+        self.assertTrue(SY._default_branch_delete_error(
+            "remote: error: By default, deleting the current branch is denied"))
+        self.assertFalse(SY._default_branch_delete_error(
+            "remote: You are not allowed to force push code to a protected branch"))
+
+    def test_sync_repo_local_full_handles_default_branch_rename(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            old_data = C.DATA_DIR
+            C.DATA_DIR = os.path.join(td, "data")
+            try:
+                src = os.path.join(td, "src.git")
+                dst_root = os.path.join(td, "dst")
+                work = os.path.join(td, "work")
+                os.makedirs(dst_root, exist_ok=True)
+                subprocess.check_call(["git", "init", "--bare", src],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "clone", src, work],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                env = dict(os.environ,
+                           GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="t@example.com",
+                           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="t@example.com")
+                with open(os.path.join(work, "a.txt"), "w") as f:
+                    f.write("one\n")
+                subprocess.check_call(["git", "-C", work, "checkout", "-B", "master"],
+                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", work, "add", "a.txt"], env=env)
+                subprocess.check_call(["git", "-C", work, "commit", "-m", "init"],
+                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", work, "push", "origin", "master"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", src, "symbolic-ref", "HEAD",
+                                       "refs/heads/master"])
+
+                src_plat = P.make("src", {"type": "local", "path": td})
+                dst_plat = P.make("dst", {"type": "local", "path": dst_root})
+                repo = {"name": "demo", "clone_url": src}
+
+                st, detail, errs = SY.sync_repo(
+                    repo, src_plat, {"dst": dst_plat}, "full")
+                self.assertEqual(st, "ok", (st, detail, errs))
+                dst_repo = os.path.join(dst_root, "demo.git")
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", dst_repo, "symbolic-ref", "--short", "HEAD"],
+                        text=True).strip(), "master")
+
+                # Switch source default branch from master to main and drop master
+                with open(os.path.join(work, "a.txt"), "w") as f:
+                    f.write("two\n")
+                subprocess.check_call(["git", "-C", work, "checkout", "-b", "main"],
+                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", work, "commit", "-am", "move to main"],
+                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", work, "push", "origin", "main"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["git", "-C", src, "symbolic-ref", "HEAD",
+                                       "refs/heads/main"])
+                subprocess.check_call(["git", "-C", src, "branch", "-D", "master"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Local target still has HEAD -> master; full sync must switch & prune
+                st2, detail2, errs2 = SY.sync_repo(
+                    repo, src_plat, {"dst": dst_plat}, "full")
+                self.assertEqual(st2, "ok", (st2, detail2, errs2))
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", dst_repo, "symbolic-ref", "--short", "HEAD"],
+                        text=True).strip(), "main")
+                branches = subprocess.check_output(
+                    ["git", "-C", dst_repo, "for-each-ref", "--format=%(refname:short)",
+                     "refs/heads/"], text=True).splitlines()
+                self.assertEqual(branches, ["main"])
+            finally:
+                C.DATA_DIR = old_data
+
+    def test_push_target_recovers_remote_default_branch_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = os.path.join(td, "hub.git")
+            os.makedirs(hub, exist_ok=True)
+            calls = []
+            switched = []
+
+            class _FakeRemote:
+                ptype = "gitlab"
+
+                def ensure_repo(self, repo):
+                    return "https://gitlab.example/me/" + repo["name"] + ".git"
+
+                def set_default_branch(self, repo, branch):
+                    switched.append((repo["name"], branch))
+                    return True, ""
+
+            def fake_run(cmd, cwd=None, timeout=None, env=None):
+                calls.append(list(cmd))
+                if cmd[:4] == ["git", "for-each-ref", "--format=%(refname)"]:
+                    return 0, "refs/heads/main\n", ""
+                if cmd[:4] == ["git", "symbolic-ref", "--quiet", "--short"]:
+                    return 0, "main\n", ""
+                if cmd[:4] == ["git", "rev-parse", "--verify", "--quiet"]:
+                    return 0, "deadbeef\n", ""
+                if cmd[:2] == ["git", "push"]:
+                    if "--prune" in cmd and not switched:
+                        return 1, "", "remote: GitLab: The default branch of a project cannot be deleted."
+                    return 0, "", ""
+                return 0, "", ""
+
+            with patch.object(P, "run", side_effect=fake_run):
+                err = SY._push_target("gitlab", _FakeRemote(), {"name": "nibid"},
+                                      hub, "full")
+            self.assertIsNone(err)
+            self.assertEqual(switched, [("nibid", "main")])
+            push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
+            self.assertEqual(len(push_cmds), 3)
+            self.assertIn("--prune", push_cmds[0])
+            self.assertNotIn("--prune", push_cmds[1])
+            self.assertIn("--prune", push_cmds[2])
+
+
+class TestWebUIAndTUIEnhancements(unittest.TestCase):
+    def test_parse_repo_url_extracts_host_owner_repo(self):
+        gh = W.parse_repo_url("https://github.com/SeaXen/gitsync.git")
+        self.assertEqual(gh["host"], "github.com")
+        self.assertEqual(gh["ptype"], "github")
+        self.assertEqual(gh["owner"], "SeaXen")
+        self.assertEqual(gh["repo"], "gitsync")
+        self.assertEqual(gh["base_url"], "https://github.com")
+
+        gl = W.parse_repo_url("https://gitlab.com/group/sub/my-repo/")
+        self.assertEqual(gl["ptype"], "gitlab")
+        self.assertEqual(gl["owner"], "group/sub")
+        self.assertEqual(gl["repo"], "my-repo")
+
+        cb = W.parse_repo_url("https://codeberg.org/alice/notes")
+        self.assertEqual(cb["ptype"], "forgejo")
+        self.assertEqual(cb["owner"], "alice")
+        self.assertEqual(cb["repo"], "notes")
+
+        for bad in ("", "ftp://github.com/a/b", "https://user:pass@github.com/a/b",
+                    "https://github.com/onlyowner", "not-a-url"):
+            with self.assertRaises(ValueError, msg=bad):
+                W.parse_repo_url(bad)
+
+    def test_mirror_commit_info_and_archive_zip(self):
+        with tempfile.TemporaryDirectory() as td:
+            empty_bare = os.path.join(td, "empty.git")
+            subprocess.check_call(["git", "init", "--bare", "-q", empty_bare])
+            info_empty = W._mirror_commit_info(empty_bare)
+            self.assertIsNone(info_empty["sha"])
+            with self.assertRaises(W._Http) as ctx:
+                W._archive_zip_bytes(empty_bare, "empty")
+            self.assertEqual(ctx.exception.code, 409)
+
+            work = os.path.join(td, "work")
+            bare = os.path.join(td, "demo.git")
+            subprocess.check_call(["git", "init", "--bare", "-q", bare])
+            subprocess.check_call(["git", "init", "-q", work])
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+            with open(os.path.join(work, "README.md"), "w") as f:
+                f.write("# hi\n")
+            subprocess.check_call(["git", "-C", work, "add", "README.md"], env=env)
+            subprocess.check_call(["git", "-C", work, "commit", "-q", "-m", "init"], env=env)
+            subprocess.check_call(["git", "-C", work, "branch", "-M", "main"], env=env)
+            subprocess.check_call(["git", "-C", work, "remote", "add", "origin", bare])
+            subprocess.check_call(["git", "-C", work, "push", "-q", "origin", "main"])
+            subprocess.check_call(["git", "-C", bare, "symbolic-ref", "HEAD", "refs/heads/main"])
+
+            info = W._mirror_commit_info(bare)
+            self.assertTrue(info["sha"])
+            self.assertTrue(info["at"])
+            self.assertEqual(info["branch"], "main")
+
+            zbytes = W._archive_zip_bytes(bare, "demo")
+            self.assertTrue(zbytes.startswith(b"PK"))
+            self.assertGreater(len(zbytes), 50)
+
+    def test_tui_dashboard_schedule_card_human_label(self):
+        with patch.object(tui, "_cached_last_records", return_value=[]), \
+             patch.object(tui, "_cached_config", return_value={"settings": {"schedule": "daily"}}), \
+             patch.object(tui, "_next_run_text", return_value="in 2h"):
+            cards = tui._dashboard_cards(0, 0, 0, 0)
+        sched_card = next(c for c in cards if c[0] == "SCHEDULE")
+        self.assertEqual(sched_card[1], "daily")
+        with patch.object(tui, "_cached_last_records", return_value=[]), \
+             patch.object(tui, "_cached_config", return_value={"settings": {"schedule": "6h"}}), \
+             patch.object(tui, "_next_run_text", return_value="in 2h"):
+            cards2 = tui._dashboard_cards(0, 0, 0, 0)
+        sched_card2 = next(c for c in cards2 if c[0] == "SCHEDULE")
+        self.assertEqual(sched_card2[1], "every 6h")
 
 
 if __name__ == '__main__':

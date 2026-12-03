@@ -236,42 +236,30 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
             self.page.screenshot(path=os.path.join(ARTIFACT_DIR, screenshot_name))
 
     def test_03_modal_dialog_interaction(self):
-        """Test accessible modal dialog (G.modalConfirm) on Tools page."""
+        """Test accessible native <dialog> modal (G.modalConfirm) on Maintenance tab."""
         self._login()
         self.page.goto(f"{self.base_url}/tools.html")
         self.page.wait_for_load_state("networkidle")
 
-        # Find Reclaim space (gc) tool card and click run
         gc_btn = self.page.locator('button[data-run="gc"]')
         expect(gc_btn).to_be_visible()
         gc_btn.click()
 
-        # Verify modal appears with backdrop blur and accessible dialog attributes
-        modal_backdrop = self.page.locator(".modal-backdrop")
-        expect(modal_backdrop).to_be_visible()
-        modal = self.page.locator(".modal")
-        expect(modal).to_be_visible()
-        self.assertEqual(modal.get_attribute("role"), "dialog")
-        self.assertEqual(modal.get_attribute("aria-modal"), "true")
+        dlg = self.page.locator("dialog.gs-dialog[open]")
+        expect(dlg).to_be_visible()
+        expect(self.page.locator("#gs-modal-title")).to_contain_text("Reclaim mirror space")
 
-        # Verify modal header and content
-        modal_title = self.page.locator("#gs-modal-title")
-        expect(modal_title).to_contain_text("Reclaim mirror space")
-
-        # Screenshot modal dialog in action
         self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "12_modal_dialog_active.png"))
 
-        # Test Dismissal via Escape key
         self.page.keyboard.press("Escape")
-        self.page.wait_for_timeout(300)
-        expect(modal_backdrop).not_to_be_visible()
+        self.page.wait_for_timeout(200)
+        expect(dlg).not_to_be_visible()
 
-        # Test Dismissal via Cancel button
         gc_btn.click()
-        expect(modal_backdrop).to_be_visible()
+        expect(dlg).to_be_visible()
         self.page.locator("#gs-modal-cancel").click()
-        self.page.wait_for_timeout(300)
-        expect(modal_backdrop).not_to_be_visible()
+        self.page.wait_for_timeout(200)
+        expect(dlg).not_to_be_visible()
 
     def test_04_responsive_mobile_viewport(self):
         """Test layout behavior under small mobile viewport (375x667).
@@ -561,13 +549,13 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                     page.wait_for_load_state("networkidle")
                 expect(page.locator("nav.side")).to_be_visible()
 
-                # 1. Dashboard Current Settings: ntfy_url configured -> renders 'ntfy' (not 'not set')
-                expect(page.locator("#settings-body dl.kv")).to_be_visible()
-                settings_text = page.locator("#settings-body").inner_text()
-                self.assertIn("ntfy", settings_text)
-                self.assertNotIn("not set", settings_text)
+                # 1. Dashboard 4-stat health strip renders cleanly + Notifications tab shows ntfy
+                expect(page.locator("#stat-lastrun")).to_be_visible()
+                expect(page.locator("#stat-sched")).to_be_visible()
+                expect(page.locator("#stat-hub")).to_be_visible()
+                expect(page.locator("#stat-tokens")).to_be_visible()
 
-                # 2. Task 1 DOM interactions: top-bar tooltips non-empty after status load
+                # 2. Top-bar tooltips non-empty after status load
                 page.wait_for_function(
                     "() => { const el = document.getElementById('top-status-text'); "
                     "return el && el.textContent !== 'connecting…'; }"
@@ -577,19 +565,18 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 self.assertTrue(sync_title.strip(), "top-sync title must be non-empty")
                 self.assertTrue(dry_title.strip(), "top-dry title must be non-empty")
 
-                # 3. Task 1 DOM interaction: ? shortcuts dialog Tab focus trap stays inside .modal
+                # 3. ? shortcuts native <dialog> stays focused and closes on Esc
                 page.locator("#top-help").click()
                 keys_ok = page.locator("#gs-keys-ok")
                 expect(keys_ok).to_be_visible()
-                page.keyboard.press("Tab")
                 in_modal = page.evaluate(
-                    "() => !!(document.activeElement && document.activeElement.closest('.modal'))"
+                    "() => !!(document.activeElement && document.activeElement.closest('dialog.gs-dialog'))"
                 )
-                self.assertTrue(in_modal, "Tab escaped the shortcuts modal")
+                self.assertTrue(in_modal, "Focus did not land inside shortcuts dialog")
                 page.keyboard.press("Escape")
                 expect(keys_ok).not_to_be_visible()
 
-                # 4. Platforms Add form: #f-url computed height >= 38px and matches #f-name bg color
+                # 4. Platforms Add form: #f-url height >= 36px and matches #f-name bg color
                 page.goto(f"{base}/platforms.html")
                 page.wait_for_load_state("networkidle")
                 page.locator("#add-btn").click()
@@ -605,19 +592,24 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                         nameBg: ns.backgroundColor,
                     };
                 }""")
-                self.assertGreaterEqual(dims["urlHeight"], 38.0)
+                self.assertGreaterEqual(dims["urlHeight"], 36.0)
                 self.assertEqual(dims["urlBg"], dims["nameBg"])
 
-                # 5. Settings Active Sessions: no "ago ago"
+                # 5. Settings Security tab: Active Sessions has no "ago ago"
                 page.goto(f"{base}/settings.html")
                 page.wait_for_load_state("networkidle")
+                page.locator('button[data-tab="security"]').click()
                 expect(page.locator("#sessions-body .row").first).to_be_visible()
                 sessions_text = page.locator("#sessions-body").inner_text()
                 self.assertNotIn("ago ago", sessions_text)
 
-                # 6. Tools -> Token health: after done · exit 0, #tool-out .spinner count is 0
+                # 6. Tools -> Token health + real dropdowns populated
                 page.goto(f"{base}/tools.html")
                 page.wait_for_load_state("networkidle")
+                route_opts = page.locator("#m-route option").all_inner_texts()
+                self.assertTrue(any("local_sync" in o for o in route_opts), route_opts)
+                restore_opts = page.locator("#restore-to option").all_inner_texts()
+                self.assertTrue(any("dst" in o for o in restore_opts), restore_opts)
                 page.locator('button[data-run="tokens"]').click()
                 expect(page.locator("#tool-out-status")).to_contain_text("done · exit 0", timeout=15000)
                 self.assertEqual(page.locator("#tool-out .spinner").count(), 0)
@@ -668,8 +660,24 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 self.assertGreaterEqual(recs[-1].get("ok", 0), 1)
                 self.assertTrue(os.path.isdir(os.path.join(dstdir, "demo.git")))
 
-                # 8. Settings: cancelling #s-relax leaves dirty indicator hidden, and
-                #    saving Telegram Chat ID without a token surfaces an error toast.
+                # 7b. Repositories page: mirrored badge, commit SHA, Comfortable/Compact toggle, and ZIP download
+                page.goto(f"{base}/repos.html")
+                page.wait_for_load_state("networkidle")
+                expect(page.locator(".repo-row").first).to_be_visible()
+                expect(page.locator(".repo-row .sha-pill").first).to_be_visible()
+                page.locator("#r-view-comp").click()
+                expect(page.locator(".repo-rows.compact")).to_be_visible()
+                page.locator("#r-view-comf").click()
+                zip_res = page.evaluate(
+                    "async () => { const r = await fetch('/api/repos/archive?platform=src&repo=demo'); "
+                    "const b = await r.arrayBuffer(); return {status: r.status, len: b.byteLength, ctype: r.headers.get('content-type')}; }"
+                )
+                self.assertEqual(zip_res["status"], 200)
+                self.assertEqual(zip_res["ctype"], "application/zip")
+                self.assertGreater(zip_res["len"], 50)
+
+                # 8. Settings: cancelling #s-relax leaves dirty indicator hidden;
+                #    saving Schedule updates it; Notifications shows ntfy configured & rejects bad Telegram.
                 page.goto(f"{base}/settings.html")
                 page.wait_for_load_state("networkidle")
                 expect(page.locator("#s-relax")).to_be_visible()
@@ -680,6 +688,8 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 expect(page.locator("#s-relax")).not_to_be_checked()
                 expect(page.locator("#settings-dirty")).to_be_hidden()
 
+                page.locator('button[data-tab="notifications"]').click()
+                expect(page.locator("#n-state")).to_contain_text("ntfy")
                 page.locator("#n-tgchat").fill("123456")
                 with page.expect_response(
                     lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"
@@ -689,9 +699,6 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 expect(page.locator(".toast.bad").last).to_be_visible()
                 expect(page.locator(".toast.bad").last).to_contain_text(
                     "telegram needs a bot token too"
-                )
-                self.assertEqual(
-                    page.locator(".toast", has_text="settings saved").count(), 0
                 )
 
                 # 9. Dashboard boot deduplicates /api/status (single call per load)

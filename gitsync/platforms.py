@@ -689,6 +689,23 @@ class GitHubPlatform:
         """allow a mirror force-push to succeed. GitHub: nothing to do."""
         return []
 
+    def set_default_branch(self, repo, branch):
+        """switch the target repo's default branch so an old branch can prune."""
+        if not branch:
+            return False, "empty branch name"
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        if not self.token and self.auth == "gh":
+            rc, _o, err = self._gh(
+                ["api", "-X", "PATCH", "repos/%s/%s" % (owner, qname),
+                 "-f", "default_branch=%s" % branch])
+            return (True, "") if rc == 0 else (False, _short_text(err))
+        rc, out = self._api("/repos/%s/%s" % (owner, qname), "PATCH",
+                            {"default_branch": branch})
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
     def delete_repo(self, repo):
         """permanently delete a repository. Opt-in only (see sync.prune_repos):
         a sync never calls this unless the route names this target."""
@@ -976,6 +993,19 @@ class GitLabPlatform:
                              % (self.name, name, _api_error(res)))
         return notes
 
+    def set_default_branch(self, repo, branch):
+        """switch the target repo's default branch so an old branch can prune."""
+        if not branch:
+            return False, "empty branch name"
+        project = self._project_id(repo)
+        if not project:
+            return False, "cannot resolve project"
+        rc, out = self._api("/projects/%s" % project, "PUT",
+                            {"default_branch": branch})
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
     def _project_id(self, repo):
         """numeric project id, or 'owner%2Fpath' for API paths"""
         path = gitlab_path(repo["name"])
@@ -1231,6 +1261,18 @@ class ForgejoPlatform:
                              % (self.name, name, _api_error(res)))
         return notes
 
+    def set_default_branch(self, repo, branch):
+        """switch the target repo's default branch so an old branch can prune."""
+        if not branch:
+            return False, "empty branch name"
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        rc, out = self._api("/repos/%s/%s" % (owner, qname), "PATCH",
+                            {"default_branch": branch})
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
     def token_info(self):
         """Forgejo/Gitea access tokens do not expire by default"""
         if not self.token:
@@ -1387,6 +1429,22 @@ class LocalPlatform:
     def prepare_push(self, repo, push_url):
         """a bare folder has no branch protection"""
         return []
+
+    def set_default_branch(self, repo, branch):
+        """point bare repo HEAD at *branch* so pruning the old branch works."""
+        if not branch:
+            return False, "empty branch name"
+        path = os.path.join(self.path, _fs_unique(repo["name"]) + ".git")
+        ref = "refs/heads/" + branch
+        rc, _, _ = run(["git", "-C", path, "rev-parse", "--verify", "--quiet",
+                        ref], timeout=30)
+        if rc != 0:
+            return False, "branch %s missing" % branch
+        rc2, _, err2 = run(["git", "-C", path, "symbolic-ref", "HEAD", ref],
+                           timeout=30)
+        if rc2 == 0:
+            return True, ""
+        return False, _short_text(err2)
 
     def delete_repo(self, repo):
         """remove the bare folder for a repo. Opt-in only (see

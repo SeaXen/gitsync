@@ -1,65 +1,89 @@
-/* Log — full log viewer with tail size, filter and optional auto-refresh. */
+/* Live Log tab — tail size, substring & severity filter, auto-refresh, download. */
 (function () {
   var G = window.Gitsync;
-  var timer = null;
 
-  function render(main) {
-    main.innerHTML =
-      G.bar("Log", "The gitsync log, newest last.") +
+  function render(host) {
+    var timer = null;
+    var levelFilter = "all";
+
+    host.innerHTML =
       '<section class="card">' +
-        '<div class="inline mb">' +
+        '<div class="repo-toolbar">' +
           '<div class="u-min140">' +
-            G.field("Tail", G.select("l-tail", "400", [200, 400, 1000, 3000])) + "</div>" +
-          '<div class="grow">' +
-            G.field("Filter", '<input type="text" id="l-q" name="filter" autocomplete="off" placeholder="filter substring…">') + "</div>" +
-          '<label class="check u-end"><input type="checkbox" id="l-auto" name="auto_refresh"> auto-refresh (3s)</label>' +
-          '<button class="btn u-end" id="l-refresh">Refresh</button>' +
+            G.field("Tail lines", G.select("l-tail", "400", [200, 400, 1000, 3000])) + "</div>" +
+          '<div class="grow u-min180">' +
+            G.field("Search log", '<input type="search" id="l-q" name="filter" autocomplete="off" placeholder="Filter substring">') + "</div>" +
+          '<div class="u-min140">' +
+            G.field("Severity", G.select("l-level", "all", [
+              { v: "all", l: "All lines" },
+              { v: "bad", l: "Errors only" },
+              { v: "warn", l: "Warnings & errors" }
+            ])) + "</div>" +
+          '<label class="check u-mb2"><input type="checkbox" id="l-auto" name="auto_refresh"> Auto-refresh (3s)</label>' +
+          '<button class="btn sm" id="l-refresh" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
+          '<a class="btn sm" href="/api/log/download">' + G.I.download + '<span>Download log</span></a>' +
         "</div>" +
-        '<div class="muted mb" id="l-meta"></div>' +
-        '<div class="viewer" id="l-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log lines">' +
+        '<div class="muted mb u-fs125" id="l-meta"></div>' +
+        '<div class="viewer" id="l-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log output">' +
           G.loading() + "</div>" +
       "</section>";
 
-    document.getElementById("l-refresh").addEventListener("click", load);
-    document.getElementById("l-tail").addEventListener("change", load);
-    var q = document.getElementById("l-q");
-    var deb;
-    q.addEventListener("input", function () {
-      clearTimeout(deb); deb = setTimeout(load, 300);
+    host.querySelector("#l-refresh").addEventListener("click", load);
+    host.querySelector("#l-tail").addEventListener("change", load);
+    host.querySelector("#l-level").addEventListener("change", function (e) {
+      levelFilter = e.target.value;
+      load();
     });
-    document.getElementById("l-auto").addEventListener("change", function (e) {
+    var qEl = host.querySelector("#l-q");
+    var deb;
+    qEl.addEventListener("input", function () {
+      clearTimeout(deb); deb = setTimeout(load, 260);
+    });
+    host.querySelector("#l-auto").addEventListener("change", function (e) {
       clearInterval(timer);
       if (e.target.checked) timer = setInterval(load, 3000);
     });
+
+    function nearBottom(el) {
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    }
+
+    function load() {
+      var tailEl = host.querySelector("#l-tail");
+      if (!tailEl) { clearInterval(timer); return; }
+      var tail = tailEl.value;
+      var q = host.querySelector("#l-q").value.trim();
+      var viewer = host.querySelector("#l-lines");
+      var stick = nearBottom(viewer);
+      G.api("GET", "/api/log?tail=" + tail + "&q=" + encodeURIComponent(q))
+        .then(function (d) {
+          var lines = d.lines || [];
+          if (levelFilter === "bad") {
+            lines = lines.filter(function (l) { return G.stateClass(l) === "l-bad"; });
+          } else if (levelFilter === "warn") {
+            lines = lines.filter(function (l) {
+              var c = G.stateClass(l);
+              return c === "l-bad" || c === "l-warn";
+            });
+          }
+          host.querySelector("#l-meta").textContent =
+            lines.length + " shown" + (q || levelFilter !== "all" ? " (filtered)" : "") + " of " + d.total + " total lines";
+          if (!lines.length) {
+            viewer.innerHTML = '<div class="muted">' +
+              (q || levelFilter !== "all" ? "No matching log lines." : "No log lines recorded yet.") + "</div>";
+            return;
+          }
+          viewer.innerHTML = lines.map(function (l) {
+            return '<div class="' + G.stateClass(l) + '">' + G.esc(l) + "</div>";
+          }).join("");
+          if (stick) viewer.scrollTop = viewer.scrollHeight;
+        }).catch(function (e) {
+          viewer.innerHTML = G.errorBox(e);
+        });
+    }
+
     load();
   }
 
-  function nearBottom(el) {
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-  }
-
-  function load() {
-    var tail = document.getElementById("l-tail").value;
-    var q = document.getElementById("l-q").value.trim();
-    var viewer = document.getElementById("l-lines");
-    var stick = nearBottom(viewer);
-    G.api("GET", "/api/log?tail=" + tail + "&q=" + encodeURIComponent(q))
-      .then(function (d) {
-        document.getElementById("l-meta").textContent =
-          d.shown + " shown" + (q ? " (filtered)" : "") + " of " + d.total + " lines";
-        if (!d.lines.length) {
-          viewer.innerHTML = '<div class="empty">' +
-            (q ? "no matching lines" : "no log lines yet") + "</div>";
-          return;
-        }
-        viewer.innerHTML = d.lines.map(function (l) {
-          return '<div class="' + G.stateClass(l) + '">' + G.esc(l) + "</div>";
-        }).join("");
-        if (stick) viewer.scrollTop = viewer.scrollHeight;   // don't yank the reader
-      }).catch(function (e) {
-        document.getElementById("l-lines").innerHTML = G.errorBox(e);
-      });
-  }
-
-  G.mount("log", render);
+  window.GitsyncLogTab = { render: render };
 })();

@@ -323,6 +323,7 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False):
     # LFS/submodule awareness: refs are synced either way, so this is a log
     # line, not a failure — red runs people cannot fix train them to ignore
     # red runs. A target clone missing its LFS blobs is still worth saying.
+    _sync_hub_head(hub, clean_src_url, genv, preferred=repo.get("default_branch"))
     _note_extras(hub, name)
 
     # 2. push to each target
@@ -382,6 +383,93 @@ def _secure_hub_config(hub):
         pass
 
 
+def _hub_head_branch(hub):
+    """Return the branch name hub HEAD points to, if that branch exists."""
+    rc, out, _ = P.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                       cwd=hub, timeout=30)
+    if rc == 0 and out.strip():
+        branch = out.strip()
+        rc2, _, _ = P.run(["git", "rev-parse", "--verify", "--quiet",
+                           "refs/heads/" + branch], cwd=hub, timeout=30)
+        if rc2 == 0:
+            return branch
+    return None
+
+
+def _sync_hub_head(hub, clean_src_url, genv, preferred=None):
+    """Keep bare hub HEAD aligned with source when default branch changes.
+
+    `git remote update --prune` updates refs/heads/* but leaves HEAD pointing
+    at a deleted old default branch (e.g. master -> main), breaking `--mirror`
+    and default-branch recovery on targets.
+    """
+    if preferred:
+        rc, _, _ = P.run(["git", "rev-parse", "--verify", "--quiet",
+                          "refs/heads/" + preferred], cwd=hub, timeout=30)
+        if rc == 0:
+            if _hub_head_branch(hub) != preferred:
+                P.run(["git", "symbolic-ref", "HEAD",
+                       "refs/heads/" + preferred], cwd=hub, timeout=30)
+            return
+    if _hub_head_branch(hub):
+        return
+    branch = None
+    rc, out, _ = P.run(["git", "ls-remote", "--symref", clean_src_url, "HEAD"],
+                       timeout=60, env=genv)
+    if rc == 0:
+        for line in out.splitlines():
+            if line.startswith("ref: refs/heads/"):
+                cand = line.split("\t", 1)[0][len("ref: refs/heads/"):].strip()
+                rc2, _, _ = P.run(["git", "rev-parse", "--verify", "--quiet",
+                                   "refs/heads/" + cand], cwd=hub, timeout=30)
+                if rc2 == 0:
+                    branch = cand
+                    break
+    if not branch:
+        for cand in ("main", "master"):
+            rc2, _, _ = P.run(["git", "rev-parse", "--verify", "--quiet",
+                               "refs/heads/" + cand], cwd=hub, timeout=30)
+            if rc2 == 0:
+                branch = cand
+                break
+    if not branch:
+        rc3, refs, _ = P.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            cwd=hub, timeout=30)
+        if rc3 == 0 and refs.strip():
+            branch = refs.strip().splitlines()[0].strip()
+    if branch:
+        P.run(["git", "symbolic-ref", "HEAD", "refs/heads/" + branch],
+              cwd=hub, timeout=30)
+
+
+def _recover_default_branch(tname, tplat, repo, hub, clean_push_url, push_url,
+                            cmd, tenv, err, relax):
+    """Push new heads first, switch target default_branch, then re-run prune push."""
+    branch = _hub_head_branch(hub)
+    if not branch:
+        return 1, err
+    np_cmd = ["git", "push", "--force", clean_push_url] + HEAD_TAGS
+    rc_np, _, err_np = P.run(np_cmd, cwd=hub, timeout=P.GIT_TIMEOUT, env=tenv)
+    if rc_np != 0 and _protection_error(err_np) and relax:
+        try:
+            for note in tplat.prepare_push(repo, push_url) or []:
+                log("    %s" % note)
+            rc_np, _, err_np = P.run(np_cmd, cwd=hub, timeout=P.GIT_TIMEOUT,
+                                     env=tenv)
+        except Exception as e:
+            log("    %s: prepare_push failed: %s" % (tname, str(e)[:100]))
+    if rc_np != 0:
+        return rc_np, err_np
+    ok, note = tplat.set_default_branch(repo, branch)
+    if not ok:
+        return 1, "%s (could not switch default branch to '%s': %s)" % (
+            _short_error(err), branch, note)
+    log("    %s: default branch switched to '%s'" % (tname, branch))
+    rc_rt, _, err_rt = P.run(cmd, cwd=hub, timeout=P.GIT_TIMEOUT, env=tenv)
+    return rc_rt, err_rt
+
+
 def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
                  relax=False):
     """push the hub to one target. Returns None on success, else an error.
@@ -426,6 +514,12 @@ def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
             except Exception as e:
                 log("    %s: prepare_push failed: %s"
                     % (tname, str(e)[:100]))
+        if rc != 0 and mode == "full" and refspecs is None and \
+                _default_branch_delete_error(err) and \
+                hasattr(tplat, "set_default_branch"):
+            rc, err = _recover_default_branch(
+                tname, tplat, repo, hub, clean_push_url, push_url,
+                cmd, tenv, err, relax)
         if rc != 0:
             if "non-fast-forward" in (err or "") or \
                     "fetch first" in (err or ""):
@@ -1265,6 +1359,17 @@ def _protection_error(err):
     # treating it as protection used to advise relaxing protection for those
     return ("protected branch" in e or "protected branches" in e
             or "force push" in e or "not allowed to force push" in e)
+
+
+def _default_branch_delete_error(err):
+    """did pruning fail because the target still points HEAD at the old branch?"""
+    e = (err or "").lower()
+    if ("deleting the current branch" in e
+            or "refusing to delete the current branch" in e):
+        return True
+    return ("default branch" in e and
+            ("cannot be deleted" in e or "can't be deleted" in e
+             or "denied" in e or "protected" in e))
 
 
 import re as _re
