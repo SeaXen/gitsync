@@ -298,7 +298,9 @@ def read_log_tail(n=150):
             lines = f.read().splitlines()[-n:]
         _log_cache["key"] = key
         _log_cache["lines"] = lines
-        state["log_tail"] = lines
+        if lines != state.get("log_tail"):
+            state["log_tail"] = lines
+            state["dirty"] = True
     except OSError:
         state["log_tail"] = []
 
@@ -501,6 +503,20 @@ def menu(stdscr, title, items, note=None):
         ch = stdscr.getch()
         if ch == getattr(curses, "KEY_RESIZE", 410):
             _handle_resize(stdscr)
+            continue
+        if ch == curses.KEY_MOUSE:
+            try:
+                _eid, _mx, my, _bz, bstate = curses.getmouse()
+            except Exception:
+                bstate = 0
+            if items:
+                if bstate & curses.BUTTON1_CLICKED:
+                    if 3 <= my < min(h - 1, 3 + len(items)):
+                        idx = my - 3
+                elif bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                    idx = max(0, idx - 1)
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    idx = min(len(items) - 1, idx + 1)
             continue
         if ch in (ord("b"), ord("B"), 27):
             return
@@ -1896,7 +1912,17 @@ def _scroll_view(stdscr, title, lines, start=0):
         if ch == getattr(curses, "KEY_RESIZE", 410):
             _handle_resize(stdscr)
             continue
-        if ch in (ord("b"), ord("B"), 27):
+        if ch == curses.KEY_MOUSE:
+            try:
+                _eid, _mx, _my, _bz, bstate = curses.getmouse()
+            except Exception:
+                bstate = 0
+            if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                scroll = max(0, scroll - 3)
+            elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                scroll = min(max(0, len(shown) - 1), scroll + 3)
+            continue
+        if ch in (ord("b"), ord("B"), ord("q"), ord("Q"), 27):
             if ch == 27 and state["search"]:
                 state["search"] = ""
                 continue
@@ -1986,16 +2012,18 @@ def status_line(cfg=None):
 
 
 def update_clock(stdscr):
-    """Ask for a full redraw because the clock ticked.
+    """Repaint only the 19 clock cells so idle ticks stay lightweight.
 
-    This used to repaint only the 19 clock cells and call doupdate(), to
-    keep the byte count on the wire tiny. That was wrong: draw() erases
-    stdscr and the panels live in their own windows, so a bare stdscr
-    flush overwrote the panels with blanks — which is why the Platforms
-    and Routes tabs rendered empty while the Log tab (no panels) was fine.
-    Redrawing everything is a slightly larger diff and always correct.
+    All tabs and panels draw straight onto stdscr now (no separate panel
+    windows exist), so updating row 1's clock slice and flushing via
+    commit_screen() preserves the rest of the screen without a full redraw.
     """
-    state["dirty"] = True
+    h, w = stdscr.getmaxyx()
+    if h < 10 or w < 34:
+        return
+    safe_add(stdscr, 1, CLOCK_X,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S"), curses.A_DIM)
+    commit_screen(stdscr)
 
 
 def _tab_items():
@@ -2424,6 +2452,10 @@ def eff_mode_cached():
     return val
 
 
+ROUTE_FMT = "%-16.16s %-9s %-6s %-17.17s %s"
+ROUTE_HEAD = ROUTE_FMT % ("ROUTE", "DIRECTION", "EVERY", "NEXT", "PATH")
+
+
 def draw_routes(stdscr, h, w, G, R, dim):
     cached = _draw_cache_get("routes_panel")
     if cached is None:
@@ -2436,8 +2468,7 @@ def draw_routes(stdscr, h, w, G, R, dim):
                      "gitlab,forgejo)", dim))
         head = None
     else:
-        head = ("%-16.16s %-8s %-6s %-12.12s %s"
-                % ("ROUTE", "DIRECTION", "EVERY", "NEXT", "PATH"))
+        head = ROUTE_HEAD
     inner = w - 6
     for i, (text, attr) in enumerate(rows):
         if len(text) > inner:
@@ -2478,8 +2509,7 @@ def _build_route_rows():
         meta = "mesh" if mesh else "one-way"
         when = "PAUSED" if not route_on else nxt
         attr = curses.A_DIM if not route_on else curses.A_BOLD
-        rows.append((("%-16.16s %-8s %-6s %-12.12s %s"
-                      % (name, meta, sched, when, arrow)), attr))
+        rows.append((ROUTE_FMT % (name, meta, sched, when, arrow), attr))
         extra = []
         try:
             extra.append(_route_last(name))
@@ -3567,11 +3597,16 @@ def draw_history_tab(stdscr, h, w):
     The old line was "%s | %d ok, %d partial, %d failed of %d | %ss", so
     nothing lined up and a 20-run list was unreadable.
     """
+    try:
+        G, R = curses.color_pair(2), curses.color_pair(4)
+    except Exception:
+        G = R = 0
     recs = _cached_last_records(40)
     durs = [r.get("elapsed_sec", 0) or 0 for r in recs[-30:]]
     spark = _sparkline(durs)
-    title = "RUN HISTORY (%d runs)" % len(recs)
-    if spark:
+    n_recs = len(recs)
+    title = "RUN HISTORY (%d %s)" % (n_recs, "run" if n_recs == 1 else "runs")
+    if len(durs) >= 2 and spark.strip():
         title += "   duration trend: %s" % spark
     peak = max(durs) if durs else 0
     bar_w = max(8, min(24, w - 52))
@@ -3581,22 +3616,28 @@ def draw_history_tab(stdscr, h, w):
     for r in list(reversed(recs))[scroll:scroll + max(0, avail - 1)]:
         dur = r.get("elapsed_sec") or 0
         bar = "#" * int(round(bar_w * (dur / peak))) if peak else ""
+        ts = str(r.get("finished_at") or "").replace("T", " ").rstrip("Z")[:19]
+        bad = (r.get("failed") or 0) + (r.get("partial") or 0)
         if r.get("dry_run"):
             # a dry run records what it *would* change; showing it as
             # "N ok" made a preview look like a successful sync
-            line = HIST_FMT % (r.get("finished_at"), "dry", "-", "-",
+            line = HIST_FMT % (ts, "dry", "-", "-",
                                r.get("repos", 0), "%ss" % dur,
                                "%d would change" % (r.get("would_change")
                                                     or 0))
             attr = curses.A_DIM
+        elif r.get("skipped") and not r.get("repos") and not bad:
+            line = HIST_FMT % (ts, "skip", "-", "-",
+                               0, "%ss" % dur,
+                               "skipped (no route due)")
+            attr = curses.A_DIM
         else:
             # partial is not ok (a target refused, or a mesh skipped a
             # conflict): showing "failed" only painted such a run green
-            bad = (r.get("failed") or 0) + (r.get("partial") or 0)
-            line = HIST_FMT % (r.get("finished_at"), r.get("ok", 0),
+            line = HIST_FMT % (ts, r.get("ok", 0),
                                r.get("partial", 0), r.get("failed", 0),
                                r.get("repos", 0), "%ss" % dur, bar)
-            attr = curses.color_pair(4) if bad else curses.color_pair(2)
+            attr = R if bad else G
         rows.append((_truncate_ellipsis(line, max(0, w - 8)), attr))
     if not rows:
         rows.append(("no runs recorded yet — press S to sync", curses.A_DIM))
@@ -3672,12 +3713,15 @@ def draw_settings(stdscr, h, w, dim):
     left = _kv_rows(sync_pairs)
     right = _kv_rows(where_pairs, label_w=12)
     hint = ("[O] options   [C] schedule   [A] accounts   [W] wizard   "
-            "[N] notify test")
+            "[N] notifications")
     if w < 100:
         body = ([("SYNC", curses.A_DIM | curses.A_BOLD)] + left +
                 [("", 0), ("SCHEDULE & PATHS", curses.A_DIM | curses.A_BOLD)] +
                 right)
         _panel_rows(stdscr, h, w, 3, body, "SETTINGS & CONFIGURATION")
+        if h - 2 > 3:
+            safe_add(stdscr, h - 2, 1,
+                     _truncate_ellipsis(hint, max(0, w - 2)), dim)
     else:
         usable = w - 2 - 1
         lw = max(38, min(46, usable - 52))
@@ -3689,12 +3733,8 @@ def draw_settings(stdscr, h, w, dim):
                   "WHEN & WHERE")
         hint_row = 3 + ph
         if hint_row < h - 1:
-            safe_add(stdscr, hint_row, 1, hint[:w - 2], dim)
-    if w < 100:
-        if h - 2 > 3:
-            safe_add(stdscr, h - 2, 1, hint[:w - 2], dim)
-    else:
-        safe_add(stdscr, h - 2, 1, hint[:w - 2], dim)
+            safe_add(stdscr, hint_row, 1,
+                     _truncate_ellipsis(hint, max(0, w - 2)), dim)
 
 
 HEALTH_TTL = 30          # seconds between health refreshes (network + disk walk)
@@ -3766,18 +3806,21 @@ def refresh_health(force=False):
         _health_busy.release()
 
 
-def _health_strip(stdscr, row, w, G, Y, R, dim):
-    """one line: token health + hub disk + webhook receiver state (cached)
+def _health_strip(stdscr, row, w, G, Y, R, dim, include_hub=False):
+    """one line: token health + webhook receiver state (cached)
 
     Segments are packed until they stop fitting and the rest are dropped, so
     a narrow terminal shows whole facts instead of "webhooks: conf".
+    When the MIRROR HUB card is already visible on the Dashboard, the
+    duplicate hub disk segment is omitted.
     """
     if row >= stdscr.getmaxyx()[0] - 2:
         return
     with _health_lock:
-        segs = [(_health["tok_txt"], _health["tok_attr"]),
-                (_health["disk_txt"], 0),
-                (_health["wh_txt"], 0)]
+        segs = [(_health["tok_txt"], _health["tok_attr"])]
+        if include_hub:
+            segs.append((_health["disk_txt"], 0))
+        segs.append((_health["wh_txt"], 0))
     x = 1
     for text, attr in segs:
         text = str(text or "")
@@ -4034,39 +4077,43 @@ def draw_dashboard(stdscr, h, w, Cc, G, Y, R, dim):
                       "ROUTES (%d)" % len(state["routes"]))
             row += 4
 
-    # ---- health strip: token health, hub size, webhook receiver ----
-    _health_strip(stdscr, row, w, G, Y, R, dim)
-    row += 2
+    # ---- health strip: token health, webhook receiver (hub is on card) ----
+    has_hub_card = any(c and c[0] == "MIRROR HUB" for c in (cards or []))
+    _health_strip(stdscr, row, w, G, Y, R, dim, include_hub=not has_hub_card)
+    if row < h - 2:
+        row += 2 if (h - row - 3) >= 3 else 1
 
-    lines = state["sync_lines"] if state["syncing"] else state["log_tail"]
-    q = state["search"].lower()
-    if q:
-        lines = [l for l in lines if q in l.lower()]
-    log_rows = []
-    avail_log = max(3, h - row - 2)
-    for line in _log_window(lines, avail_log):
-        attr = 0
-        if re.search(r"\b(FAIL|failed|error)\b", line, re.I):
-            attr = R
-        elif " OK " in line or re.search(r"\b(success|finished)\b", line, re.I):
-            attr = G
-        elif "===" in line:
-            attr = curses.A_BOLD
-        log_rows.append((_truncate_ellipsis(line, max(0, w - 8)), attr))
-    if not log_rows:
+    panel_h = h - row - 1
+    if panel_h >= 3:
+        lines = state["sync_lines"] if state["syncing"] else state["log_tail"]
+        q = state["search"].lower()
         if q:
-            log_rows.append(("(no line matches '%s' — Esc clears filter)"
-                             % state["search"], dim))
-        else:
-            log_rows.append(("(no log lines yet)", dim))
-    title = "LOG (live tail — L for full log, H for history)"
-    if q:
-        title = "LOG (filtered '%s': %d lines — Esc clears)" % (
-            state["search"], len(lines))
-    elif state.get("log_scroll"):
-        title = ("LOG (scrolled back %d — wheel down or Esc to follow)"
-                 % state["log_scroll"])
-    _panel_at(stdscr, row, 1, w - 2, max(3, h - row - 1), log_rows, title)
+            lines = [l for l in lines if q in l.lower()]
+        log_rows = []
+        avail_log = max(1, panel_h - 2)
+        for line in _log_window(lines, avail_log):
+            attr = 0
+            if re.search(r"\b(FAIL|failed|error)\b", line, re.I):
+                attr = R
+            elif " OK " in line or re.search(r"\b(success|finished)\b", line, re.I):
+                attr = G
+            elif "===" in line:
+                attr = curses.A_BOLD
+            log_rows.append((_truncate_ellipsis(line, max(0, w - 8)), attr))
+        if not log_rows:
+            if q:
+                log_rows.append(("(no line matches '%s' — Esc clears filter)"
+                                 % state["search"], dim))
+            else:
+                log_rows.append(("(no log lines yet)", dim))
+        title = "LOG (live tail — L for full log, H for history)"
+        if q:
+            title = "LOG (filtered '%s': %d lines — Esc clears)" % (
+                state["search"], len(lines))
+        elif state.get("log_scroll"):
+            title = ("LOG (scrolled back %d — wheel down or Esc to follow)"
+                     % state["log_scroll"])
+        _panel_at(stdscr, row, 1, w - 2, panel_h, log_rows, title)
 
 
 # ---------------------------------------------------------------- snapshot
@@ -4180,10 +4227,10 @@ def global_help_lines():
         "  R          Refresh platforms status and health checks",
         "  E          Browse repositories (view details, selective sync, add to route)",
         "  A          Accounts / platforms manager (add, edit, test, delete, browser login)",
-        "  P          Pause / resume global sync (or route target in Tab 2)",
+        "  P          Pause / resume global sync (or route target in Tab 3)",
         "  C          Schedule timer (systemd / cron interval configuration)",
         "  O          Options and global settings",
-        "  N          Notifications (Discord / Telegram webhooks)",
+        "  N          Notifications (Discord, Telegram, ntfy, webhook, SMTP)",
         "  T          Tools menu (doctor, disk cleanup, drift fix, update)",
         "  W          Launch setup wizard",
         "  L          Full log viewer",
@@ -4298,7 +4345,6 @@ def _run(stdscr):
         elif now - last_clock >= 1.0:
             update_clock(stdscr)
             last_clock = now
-            dirty = True
         _t0 = time.time()
         try:
             wch = stdscr.get_wch()
@@ -4308,9 +4354,12 @@ def _run(stdscr):
             else:
                 ch = wch
                 char_val = ""
-        except (curses.error, AttributeError):
+        except AttributeError:
             ch = stdscr.getch()
             char_val = chr(ch) if (32 <= ch < 0x110000 and ch != 127) else ""
+        except curses.error:
+            ch = -1
+            char_val = ""
         # a live terminal blocks ~1s in getch (timeout 1000) when idle; a
         # closed/orphaned terminal returns -1 instantly (EOF). Count instant
         # empty reads and exit, rather than busy-spinning a core forever.

@@ -2736,6 +2736,252 @@ class TestTui(unittest.TestCase):
         norm_win = MockWin(24, 80)
         tui.draw(norm_win)
 
+    class _FakeScreen:
+        def __init__(self, h, w):
+            self.h = h
+            self.w = w
+            self.writes = []
+
+        def getmaxyx(self):
+            return self.h, self.w
+
+        def erase(self):
+            self.writes.clear()
+
+        def addnstr(self, y, x, text, n, attr=0):
+            s = str(text)[:n]
+            self.writes.append((y, x, s, attr))
+
+        def row_text(self, y):
+            row = [" "] * self.w
+            for ry, rx, s, _attr in self.writes:
+                if ry == y:
+                    for i, ch in enumerate(s):
+                        if 0 <= rx + i < self.w:
+                            row[rx + i] = ch
+            return "".join(row).rstrip()
+
+        def all_text(self):
+            return "\n".join(self.row_text(y) for y in range(self.h))
+
+    def test_tui_draw_settings_single_hint(self):
+        win = self._FakeScreen(32, 120)
+        tui._DRAW_CACHE.clear()
+        orig_status = dict(tui._status_cache)
+        orig_health = dict(tui._health)
+        orig_routes = tui.state.get("routes")
+        orig_plats = tui.state.get("platforms")
+        try:
+            tui._status_cache.update(at=time.time(), txt="timer: active")
+            tui._health.update(at=time.time(), wh_txt="webhooks: not set up")
+            tui.state["routes"] = []
+            tui.state["platforms"] = []
+            with patch.object(tui.C, "load_config", return_value={}):
+                tui.draw_settings(win, 32, 120, tui.curses.A_DIM)
+        finally:
+            tui._DRAW_CACHE.clear()
+            tui._status_cache.update(orig_status)
+            tui._health.update(orig_health)
+            tui.state["routes"] = orig_routes
+            tui.state["platforms"] = orig_plats
+        screen = win.all_text()
+        self.assertEqual(screen.count("[O] options"), 1, screen)
+        self.assertIn("[N] notifications", screen)
+        self.assertNotIn("[N] notify test", screen)
+
+    def test_tui_draw_history_skipped_and_singular(self):
+        win = self._FakeScreen(32, 120)
+        rec = {
+            "finished_at": "2026-12-03T12:00:05Z",
+            "skipped": True,
+            "repos": 0,
+            "ok": 0,
+            "partial": 0,
+            "failed": 0,
+            "elapsed_sec": 0.1,
+        }
+        orig_scroll = tui.state.get("scroll")
+        tui._DRAW_CACHE.clear()
+        try:
+            tui.state["scroll"] = 0
+            with patch.object(tui, "_cached_last_records", return_value=[rec]), \
+                 patch.object(tui.curses, "color_pair", side_effect=lambda n: n * 100):
+                tui.draw_history_tab(win, 32, 120)
+        finally:
+            tui._DRAW_CACHE.clear()
+            tui.state["scroll"] = orig_scroll
+        screen = win.all_text()
+        self.assertIn("1 run", screen)
+        self.assertNotIn("1 runs", screen)
+        self.assertNotIn("duration trend:", screen)
+        self.assertIn("2026-12-03 12:00:05", screen)
+        self.assertIn("skipped", screen)
+        row_writes = [w for w in win.writes if "skipped" in w[2] or "2026-12-03" in w[2]]
+        self.assertTrue(row_writes)
+        for _y, _x, txt, attr in row_writes:
+            self.assertNotEqual(attr, 200, "skipped row should not use green color_pair(2): %r" % txt)
+            self.assertEqual(attr, tui.curses.A_DIM)
+
+    def test_tui_dashboard_log_panel_80x24(self):
+        win = self._FakeScreen(24, 80)
+        tui._DRAW_CACHE.clear()
+        orig_status = dict(tui._status_cache)
+        orig_health = dict(tui._health)
+        saved = {k: tui.state.get(k) for k in (
+            "syncing", "log_tail", "log_scroll", "search", "platforms",
+            "platforms_loaded", "routes", "records")}
+        try:
+            tui._status_cache.update(at=time.time(), txt="timer: active")
+            tui._health.update(
+                at=time.time(),
+                tok_txt="tokens: all OK",
+                tok_attr=0,
+                disk_txt="hub: 2 mirrors, 1.0 MB, disk 20% full",
+                disk_attr=0,
+                wh_txt="webhooks: not set up",
+                wh_attr=0,
+            )
+            tui.state.update(
+                syncing=False,
+                log_tail=["line 1", "line 2", "line 3", "line 4"],
+                log_scroll=0,
+                search="",
+                platforms=[("gh", "github", True, True, "ok", "2")],
+                platforms_loaded=True,
+                routes=[("main", "gh", ["gl"], [], [], "one-way", [], True)],
+                records=[],
+            )
+            with patch.object(tui.C, "load_config", return_value={"platforms": {}, "routes": [], "settings": {}}), \
+                 patch.object(tui, "_cached_last_records", return_value=[]):
+                tui.draw_dashboard(win, 24, 80, 0, 0, 0, 0, tui.curses.A_DIM)
+        finally:
+            tui._DRAW_CACHE.clear()
+            tui._status_cache.update(orig_status)
+            tui._health.update(orig_health)
+            tui.state.update(saved)
+        screen = win.all_text()
+        self.assertIn("line 4", screen, "newest log line must be visible at 80x24:\n" + screen)
+        self.assertEqual(win.row_text(23), "", "bottom border must not overwrite row h-1 (23):\n" + screen)
+
+    def test_tui_help_lists_tab3_and_all_channels(self):
+        text = "\n".join(tui.global_help_lines())
+        self.assertIn("Tab 3", text)
+        self.assertNotIn("Tab 2", text)
+        for ch_name in ("Discord", "Telegram", "ntfy", "webhook", "SMTP"):
+            self.assertIn(ch_name, text)
+
+    def test_tui_routes_next_column_not_truncated(self):
+        win = self._FakeScreen(32, 120)
+        tui._DRAW_CACHE.clear()
+        orig_routes = tui.state.get("routes")
+        orig_sched = tui.state.get("route_sched")
+        cfg = {
+            "platforms": {"gh": {"type": "github"}, "gl": {"type": "gitlab"}},
+            "routes": [{"name": "main", "source": "gh", "targets": ["gl"], "schedule": "hourly"}],
+            "settings": {"schedule": "hourly"},
+        }
+        try:
+            tui.state["routes"] = [("main", "gh", ["gl"], [], [], "one-way", [], True)]
+            tui.state["route_sched"] = {"main": "hourly"}
+            with patch.object(tui.C, "load_config", return_value=cfg), \
+                 patch.object(tui.SYNC, "next_due_text", return_value="on next timer run"), \
+                 patch.object(tui.SYNC, "last_route_run", return_value=None), \
+                 patch.object(tui.SYNC, "last_records", return_value=[]):
+                tui.draw_routes(win, 32, 120, 0, 0, tui.curses.A_DIM)
+        finally:
+            tui._DRAW_CACHE.clear()
+            tui.state["routes"] = orig_routes
+            tui.state["route_sched"] = orig_sched
+        screen = win.all_text()
+        self.assertIn("on next timer run", screen)
+        self.assertNotIn("on next time ", screen)
+
+    def test_tui_dashboard_omits_duplicate_hub_in_health_strip(self):
+        win = self._FakeScreen(32, 120)
+        tui._DRAW_CACHE.clear()
+        orig_status = dict(tui._status_cache)
+        orig_health = dict(tui._health)
+        saved = {k: tui.state.get(k) for k in (
+            "syncing", "log_tail", "log_scroll", "search", "platforms",
+            "platforms_loaded", "routes", "records")}
+        try:
+            tui._status_cache.update(at=time.time(), txt="timer: active")
+            tui._health.update(
+                at=time.time(),
+                tok_txt="tokens: all OK",
+                tok_attr=0,
+                disk_txt="hub: 2 mirrors, 1.0 MB, disk 20% full",
+                disk_attr=0,
+                wh_txt="webhooks: not set up",
+                wh_attr=0,
+            )
+            tui.state.update(
+                syncing=False,
+                log_tail=["ok line"],
+                log_scroll=0,
+                search="",
+                platforms=[("gh", "github", True, True, "ok", "2")],
+                platforms_loaded=True,
+                routes=[("main", "gh", ["gl"], [], [], "one-way", [], True)],
+                records=[],
+            )
+            with patch.object(tui.C, "load_config", return_value={"platforms": {}, "routes": [], "settings": {}}), \
+                 patch.object(tui, "_cached_last_records", return_value=[]):
+                tui.draw_dashboard(win, 32, 120, 0, 0, 0, 0, tui.curses.A_DIM)
+        finally:
+            tui._DRAW_CACHE.clear()
+            tui._status_cache.update(orig_status)
+            tui._health.update(orig_health)
+            tui.state.update(saved)
+        screen = win.all_text()
+        self.assertIn("MIRROR HUB", screen)
+        self.assertEqual(screen.count("20% full"), 1, screen)
+        self.assertNotIn("hub: 2 mirrors", screen)
+
+    def test_tui_menu_and_scroll_view_mouse(self):
+        class _MouseScreen(self._FakeScreen):
+            def __init__(self, h, w, keys):
+                super().__init__(h, w)
+                self._keys = list(keys)
+                self.frames = []
+
+            def getch(self):
+                self.frames.append(self.all_text())
+                return self._keys.pop(0)
+
+        called = []
+        mouse_events = [
+            (0, 0, 5, 0, tui.curses.BUTTON1_CLICKED),   # selects row 5 -> idx 2 ("three")
+            (0, 0, 0, 0, tui.curses.BUTTON4_PRESSED),   # wheel up -> idx 1 ("two")
+        ]
+        mwin = _MouseScreen(24, 80, [tui.curses.KEY_MOUSE, tui.curses.KEY_MOUSE, 10])
+        items = [
+            ("one", "", lambda: called.append("one")),
+            ("two", "", lambda: called.append("two")),
+            ("three", "", lambda: called.append("three")),
+        ]
+        with patch.object(tui.curses, "getmouse", side_effect=mouse_events), \
+             patch.object(tui.curses, "color_pair", return_value=0):
+            tui.menu(mwin, "TEST", items)
+        self.assertEqual(called, ["two"])
+
+        orig_search = tui.state.get("search")
+        sv_events = [
+            (0, 0, 0, 0, tui.curses.BUTTON5_PRESSED),   # wheel down: 5 -> 8
+            (0, 0, 0, 0, tui.curses.BUTTON4_PRESSED),   # wheel up: 8 -> 5
+        ]
+        swin = _MouseScreen(10, 40, [tui.curses.KEY_MOUSE, tui.curses.KEY_MOUSE, ord("q")])
+        lines = ["line %d" % i for i in range(30)]
+        try:
+            tui.state["search"] = ""
+            with patch.object(tui.curses, "getmouse", side_effect=sv_events), \
+                 patch.object(tui.curses, "color_pair", return_value=0):
+                tui._scroll_view(swin, "VIEW", lines, start=5)
+        finally:
+            tui.state["search"] = orig_search
+        self.assertIn("line 8", swin.frames[1])
+        self.assertIn("line 5", swin.frames[2])
+
 
 # ------------------------------------------------------------------ web UI
 
