@@ -10,9 +10,11 @@ Covers:
 7. Visual screenshot generation for audit artifacts
 """
 
+import glob
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,11 +37,29 @@ if not SHOTS_DIR:
 ARTIFACT_DIR = SHOTS_DIR
 
 
+def _launch_chromium(p):
+    """Launch Playwright Chromium, falling back to cached binaries if needed."""
+    try:
+        return p.chromium.launch(headless=True)
+    except Exception:
+        exes = sorted(glob.glob(os.path.expanduser(
+            "~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome")), reverse=True)
+        for exe in exes:
+            kw = {"headless": True, "executable_path": exe}
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                kw["args"] = ["--no-sandbox"]
+            try:
+                return p.chromium.launch(**kw)
+            except Exception:
+                continue
+        raise
+
+
 def _have_playwright():
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
-            b = p.chromium.launch()
+            b = _launch_chromium(p)
             b.close()
         return True
     except Exception:
@@ -82,10 +102,17 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
             }, f)
 
         cls._old = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+        cls._old_env = {
+            k: os.environ.get(k)
+            for k in ("GITSYNC_CONFIG_DIR", "GITSYNC_DATA_DIR", "PYTHONPATH")
+        }
         C.CONFIG_DIR = cfgdir
         C.CONFIG_FILE = os.path.join(cfgdir, "config.json")
         C.DATA_DIR = datadir
         C.MIRROR_DIR = os.path.join(datadir, "mirrors")
+        os.environ["GITSYNC_CONFIG_DIR"] = cfgdir
+        os.environ["GITSYNC_DATA_DIR"] = datadir
+        os.environ["PYTHONPATH"] = APP_DIR
 
         with open(C.log_file(), "w", encoding="utf-8") as f:
             f.write("[2026-11-10 12:00:00] === gitsync webapp test initialized ===\n")
@@ -100,7 +127,7 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
         cls.server_thread.start()
 
         cls.playwright = sync_playwright().start()
-        cls.browser = cls.playwright.chromium.launch(headless=True)
+        cls.browser = _launch_chromium(cls.playwright)
 
     @classmethod
     def tearDownClass(cls):
@@ -115,6 +142,11 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
         except Exception:
             pass
         C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = cls._old
+        for k, v in cls._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         shutil.rmtree(cls.td, ignore_errors=True)
 
     def setUp(self):
@@ -298,6 +330,9 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
             self.assertIsNotNone(box_logout)
             self.assertLessEqual(box_logout["x"] + box_logout["width"], 375 + 1,
                                  f"Page {p} top-logout overflows viewport")
+            self.assertLess(abs(box_sync["y"] - box_logout["y"]), 10,
+                            f"Page {p} top-sync and top-logout not on same row: "
+                            f"{box_sync['y']} vs {box_logout['y']}")
 
         # Verify mobile dashboard screenshot
         mobile_page.screenshot(path=os.path.join(ARTIFACT_DIR, "14_mobile_dashboard.png"))
@@ -442,6 +477,216 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
 
         # Screenshot the routes page with the live chips
         self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "16_routes_last_result_chips.png"))
+
+    def test_09_audit_regressions(self):
+        """Regression checks for audit fixes (Tasks 1-3) in an isolated local-only environment."""
+        with tempfile.TemporaryDirectory() as td:
+            cfgdir = os.path.join(td, "cfg")
+            datadir = os.path.join(td, "data")
+            srcdir = os.path.join(td, "src")
+            dstdir = os.path.join(td, "dst")
+            seed = os.path.join(td, "seed")
+            for d in (cfgdir, datadir, srcdir, dstdir, seed):
+                os.makedirs(d)
+
+            def _git(*args, cwd=None):
+                cmd = [
+                    "git",
+                    "-c", "user.name=gitsync-test",
+                    "-c", "user.email=test@example.invalid",
+                ] + list(args)
+                subprocess.run(cmd, cwd=cwd, check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            src_repo = os.path.join(srcdir, "demo.git")
+            _git("init", "--bare", "-q", src_repo)
+            _git("init", "-q", seed)
+            _git("-C", seed, "commit", "--allow-empty", "-q", "-m", "init")
+            _git("-C", seed, "branch", "-M", "main")
+            _git("-C", seed, "push", "-q", src_repo, "main")
+
+            with open(os.path.join(cfgdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "version": 1,
+                    "platforms": {
+                        "src": {"type": "local", "enabled": True, "path": srcdir},
+                        "dst": {"type": "local", "enabled": True, "path": dstdir},
+                    },
+                    "routes": [
+                        {"name": "local_sync", "source": "src", "targets": ["dst"]},
+                    ],
+                    "settings": {
+                        "schedule": "every 6h",
+                        "mode": "safe",
+                        "notify": {
+                            "on": "failure",
+                            "ntfy_url": "https://ntfy.sh/gitsync-test",
+                        },
+                    },
+                }, f)
+
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("GITSYNC_CONFIG_DIR", "GITSYNC_DATA_DIR", "PYTHONPATH")
+            }
+            old_sync = W._current_sync
+            C.CONFIG_DIR = cfgdir
+            C.CONFIG_FILE = os.path.join(cfgdir, "config.json")
+            C.DATA_DIR = datadir
+            C.MIRROR_DIR = os.path.join(datadir, "mirrors")
+            os.environ["GITSYNC_CONFIG_DIR"] = cfgdir
+            os.environ["GITSYNC_DATA_DIR"] = datadir
+            os.environ["PYTHONPATH"] = APP_DIR
+            W._current_sync = None
+            with W._cache_lock:
+                W._cache.clear()
+
+            srv = W._Server(("127.0.0.1", 0), W.make_handler(), "tok-audit", "127.0.0.1", set())
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.port}"
+            ctx = None
+            try:
+                ctx = self.browser.new_context(
+                    viewport={"width": 1280, "height": 800},
+                    color_scheme="dark",
+                )
+                page = ctx.new_page()
+                page.goto(f"{base}/")
+                page.wait_for_load_state("networkidle")
+                if page.locator("#tok").is_visible():
+                    page.locator("#tok").fill("tok-audit")
+                    page.locator("#loginbtn").click()
+                    page.wait_for_load_state("networkidle")
+                expect(page.locator("nav.side")).to_be_visible()
+
+                # 1. Dashboard Current Settings: ntfy_url configured -> renders 'ntfy' (not 'not set')
+                expect(page.locator("#settings-body dl.kv")).to_be_visible()
+                settings_text = page.locator("#settings-body").inner_text()
+                self.assertIn("ntfy", settings_text)
+                self.assertNotIn("not set", settings_text)
+
+                # 2. Task 1 DOM interactions: top-bar tooltips non-empty after status load
+                page.wait_for_function(
+                    "() => { const el = document.getElementById('top-status-text'); "
+                    "return el && el.textContent !== 'connecting…'; }"
+                )
+                sync_title = page.locator("#top-sync").get_attribute("title") or ""
+                dry_title = page.locator("#top-dry").get_attribute("title") or ""
+                self.assertTrue(sync_title.strip(), "top-sync title must be non-empty")
+                self.assertTrue(dry_title.strip(), "top-dry title must be non-empty")
+
+                # 3. Task 1 DOM interaction: ? shortcuts dialog Tab focus trap stays inside .modal
+                page.locator("#top-help").click()
+                keys_ok = page.locator("#gs-keys-ok")
+                expect(keys_ok).to_be_visible()
+                page.keyboard.press("Tab")
+                in_modal = page.evaluate(
+                    "() => !!(document.activeElement && document.activeElement.closest('.modal'))"
+                )
+                self.assertTrue(in_modal, "Tab escaped the shortcuts modal")
+                page.keyboard.press("Escape")
+                expect(keys_ok).not_to_be_visible()
+
+                # 4. Platforms Add form: #f-url computed height >= 38px and matches #f-name bg color
+                page.goto(f"{base}/platforms.html")
+                page.wait_for_load_state("networkidle")
+                page.locator("#add-btn").click()
+                expect(page.locator("#f-url")).to_be_visible()
+                dims = page.evaluate("""() => {
+                    const url = document.getElementById('f-url');
+                    const name = document.getElementById('f-name');
+                    const us = getComputedStyle(url);
+                    const ns = getComputedStyle(name);
+                    return {
+                        urlHeight: parseFloat(us.height),
+                        urlBg: us.backgroundColor,
+                        nameBg: ns.backgroundColor,
+                    };
+                }""")
+                self.assertGreaterEqual(dims["urlHeight"], 38.0)
+                self.assertEqual(dims["urlBg"], dims["nameBg"])
+
+                # 5. Settings Active Sessions: no "ago ago"
+                page.goto(f"{base}/settings.html")
+                page.wait_for_load_state("networkidle")
+                expect(page.locator("#sessions-body .row").first).to_be_visible()
+                sessions_text = page.locator("#sessions-body").inner_text()
+                self.assertNotIn("ago ago", sessions_text)
+
+                # 6. Tools -> Token health: after done · exit 0, #tool-out .spinner count is 0
+                page.goto(f"{base}/tools.html")
+                page.wait_for_load_state("networkidle")
+                page.locator('button[data-run="tokens"]').click()
+                expect(page.locator("#tool-out-status")).to_contain_text("done · exit 0", timeout=15000)
+                self.assertEqual(page.locator("#tool-out .spinner").count(), 0)
+
+                # 7. Global Pause + Sync now -> "Run anyway": dispatches POST /api/sync with force=true
+                #    and records a real sync in /api/history
+                page.goto(f"{base}/")
+                page.wait_for_load_state("networkidle")
+                page.wait_for_function(
+                    "() => { const el = document.getElementById('top-status-text'); "
+                    "return el && el.textContent !== 'connecting…'; }"
+                )
+                page.locator("#top-pause").click()
+                expect(page.locator("#top-pause-text")).to_have_text("Resume")
+                page.locator("#top-sync").click()
+                modal_ok = page.locator("#gs-modal-ok")
+                expect(modal_ok).to_be_visible()
+                expect(modal_ok).to_contain_text("Run anyway")
+
+                with page.expect_request(
+                    lambda r: r.url.endswith("/api/sync") and r.method == "POST"
+                ) as req_info, page.expect_response(
+                    lambda r: r.url.endswith("/api/sync") and r.request.method == "POST"
+                ) as resp_info:
+                    modal_ok.click()
+
+                req = req_info.value
+                resp = resp_info.value
+                self.assertEqual(resp.status, 202)
+                self.assertEqual((req.post_data_json or {}).get("force"), True)
+
+                deadline = time.time() + 15.0
+                recs = []
+                while time.time() < deadline:
+                    st = page.evaluate(
+                        "async () => await (await fetch('/api/sync/state')).json()"
+                    )
+                    hist = page.evaluate(
+                        "async () => await (await fetch('/api/history')).json()"
+                    )
+                    recs = hist.get("records") or []
+                    if not st.get("syncing") and len(recs) >= 1:
+                        break
+                    page.wait_for_timeout(150)
+
+                self.assertGreaterEqual(len(recs), 1)
+                self.assertFalse(recs[-1].get("dry_run"))
+                self.assertGreaterEqual(recs[-1].get("ok", 0), 1)
+                self.assertTrue(os.path.isdir(os.path.join(dstdir, "demo.git")))
+            finally:
+                if ctx is not None:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                W._current_sync = old_sync
+                with W._cache_lock:
+                    W._cache.clear()
 
 
 if __name__ == "__main__":
