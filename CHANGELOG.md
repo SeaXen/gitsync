@@ -4,6 +4,38 @@ All notable changes to gitsync are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.23] - 2026-12-03
+
+### Notification delivery, formatting and validation
+Discord alerts previously sent embed-only payloads that appeared blank in mobile
+channel lists; alerts now include a text `content` headline as well. Partial
+runs no longer double-count or trigger hard-failure alerts when per-route totals
+are present, failure lists label each entry `PART` or `FAIL` with fuller error
+context and a truncation notice when capped, Telegram messages use escaped HTML,
+and truncated or placeholder Discord webhook URLs are rejected on save in both
+the CLI and Web UI.
+
+### Web UI, accessibility and TUI polish
+- **Web UI & WCAG AA**: Syncing a paused route from the Web UI passes `force`;
+  log line classification uses word boundaries and distinct `l-head` section
+  headers; modals trap focus cleanly, contain overscroll, and support
+  single-button alerts; `url` and `email` inputs share consistent styling; the
+  mobile top bar stays on one row; and WCAG AA contrast and card-header
+  wrapping were tightened. Dashboard notification status and HTML escaping,
+  Settings `telegram_chat_id` preservation, session revocation and save
+  feedback, Tools spinner cleanup and card layout, and Routes, Repos,
+  Platforms, History, and Stars edge cases were fixed.
+- **TUI**: Fixed 80x24 Dashboard log panel clipping so the newest line remains
+  above the footer, omitted duplicate hub text in the health strip when the
+  Mirror Hub card is shown, aligned the Routes `NEXT` column for `on next timer run`,
+  cleaned up skipped and singular History rows, removed the duplicate Settings
+  hint while adding `[N] notifications`, updated Global Help (`Tab 3` and all 5
+  channels), kept idle clock ticks lightweight, and added mouse wheel support
+  to `menu()` and `_scroll_view()`.
+- **Tests**: Added regression coverage in `tests/test_logic.py` and expanded
+  `tests/test_webapp_playwright.py` to 9 Playwright + `axe-core` browser tests
+  with cached Chromium fallback.
+
 ## [2.1.22] - 2026-11-21
 
 ### Review-team fixes: accurate schedule, errors and dashboard health
