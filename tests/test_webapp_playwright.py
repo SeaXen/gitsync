@@ -667,6 +667,32 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 self.assertFalse(recs[-1].get("dry_run"))
                 self.assertGreaterEqual(recs[-1].get("ok", 0), 1)
                 self.assertTrue(os.path.isdir(os.path.join(dstdir, "demo.git")))
+
+                # 8. Settings: cancelling #s-relax leaves dirty indicator hidden, and
+                #    saving Telegram Chat ID without a token surfaces an error toast.
+                page.goto(f"{base}/settings.html")
+                page.wait_for_load_state("networkidle")
+                expect(page.locator("#s-relax")).to_be_visible()
+                expect(page.locator("#settings-dirty")).to_be_hidden()
+                page.locator("#s-relax").check()
+                expect(page.locator("#gs-modal-cancel")).to_be_visible()
+                page.locator("#gs-modal-cancel").click()
+                expect(page.locator("#s-relax")).not_to_be_checked()
+                expect(page.locator("#settings-dirty")).to_be_hidden()
+
+                page.locator("#n-tgchat").fill("123456")
+                with page.expect_response(
+                    lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"
+                ) as put_info:
+                    page.locator("#notify-save").click()
+                self.assertEqual(put_info.value.status, 400)
+                expect(page.locator(".toast.bad").last).to_be_visible()
+                expect(page.locator(".toast.bad").last).to_contain_text(
+                    "telegram needs a bot token too"
+                )
+                self.assertEqual(
+                    page.locator(".toast", has_text="settings saved").count(), 0
+                )
             finally:
                 if ctx is not None:
                     try:

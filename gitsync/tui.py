@@ -4334,6 +4334,9 @@ def _run(stdscr):
     dead_reads = 0
     while True:
         now = time.time()
+        if state["message"][0] and now >= state["message"][1]:
+            state["message"] = ("", 0)
+            dirty = True
         # threads raise state["dirty"] when new data arrives; merge it in
         dirty = dirty or state.get("dirty")
         if dirty or (state["syncing"] and now - last_draw > 2.0):

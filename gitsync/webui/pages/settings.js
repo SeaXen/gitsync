@@ -325,6 +325,15 @@
         "<br>log " + G.esc(S.paths.log) + "<br>data " + G.esc(S.paths.data);
       renderSignin(S.auth || {});
 
+      var dirtyPill = document.getElementById("settings-dirty");
+      var setDirty = function () {
+        if (dirtyPill) dirtyPill.classList.remove("hide");
+      };
+      var onFormDirty = function (e) {
+        if (e && e.target && e.target.id === "s-relax" && e.target.checked) return;
+        setDirty();
+      };
+
       var relaxEl = document.getElementById("s-relax");
       if (relaxEl) {
         relaxEl.addEventListener("change", function () {
@@ -336,21 +345,18 @@
               confirmText: "Enable relax protection",
               danger: true
             }).then(function (ok) {
-              if (!ok) self.checked = false;
+              if (ok) setDirty();
+              else self.checked = false;
             });
           }
         });
       }
 
-      var dirtyPill = document.getElementById("settings-dirty");
-      var setDirty = function () {
-        if (dirtyPill) dirtyPill.classList.remove("hide");
-      };
       var formEl = document.getElementById("settings-form");
       if (formEl && !formEl.dataset.wired) {
         formEl.dataset.wired = "1";
-        formEl.addEventListener("change", setDirty);
-        formEl.addEventListener("input", setDirty);
+        formEl.addEventListener("change", onFormDirty);
+        formEl.addEventListener("input", onFormDirty);
       }
       var notifyEl = document.getElementById("notify-card");
       if (notifyEl && !notifyEl.dataset.wired) {
@@ -401,8 +407,8 @@
     if (dv) body.discord_webhook = dv;
     var tv = document.getElementById("n-tgtoken").value.trim();
     var cv = document.getElementById("n-tgchat").value.trim();
-    if (tv) { body.telegram_token = tv; body.telegram_chat_id = cv; }
-    else if (S.notify && S.notify.telegram_set && cv !== (S.notify.telegram_chat_id || "")) {
+    if (tv) body.telegram_token = tv;
+    if (tv || cv !== ((S.notify && S.notify.telegram_chat_id) || "")) {
       body.telegram_chat_id = cv;
     }
     var nv = document.getElementById("n-ntfy").value.trim();

@@ -2982,6 +2982,70 @@ class TestTui(unittest.TestCase):
         self.assertIn("line 8", swin.frames[1])
         self.assertIn("line 5", swin.frames[2])
 
+    def test_run_expires_flash_message_once_while_idle(self):
+        class _IdleScreen:
+            def __init__(self):
+                self.step = 0
+
+            def keypad(self, _flag):
+                pass
+
+            def timeout(self, _ms):
+                pass
+
+            def getmaxyx(self):
+                return 24, 80
+
+            def get_wch(self):
+                self.step += 1
+                if self.step == 1:
+                    now[0] = 102.0   # still before expiry (105.0)
+                    return -1
+                if self.step == 2:
+                    now[0] = 106.0   # past expiry (105.0)
+                    return -1
+                if self.step == 3:
+                    now[0] = 108.0   # subsequent idle tick after already cleared
+                    return -1
+                return "q"
+
+        now = [100.0]
+        drawn_msgs = []
+        clocks = []
+        orig_state = dict(tui.state)
+
+        def fake_draw(_stdscr):
+            drawn_msgs.append(tui.state["message"])
+
+        def fake_clock(_stdscr):
+            clocks.append(now[0])
+
+        try:
+            tui.state["message"] = ("saved!", 105.0)
+            tui.state["dirty"] = False
+            tui.state["syncing"] = False
+            tui.state["tab"] = 0
+            tui.state["search_mode"] = False
+            with patch.object(tui.curses, "curs_set"), \
+                 patch.object(tui.curses, "has_colors", return_value=False), \
+                 patch.object(tui.curses, "mousemask", create=True), \
+                 patch.object(tui, "apply_theme"), \
+                 patch.object(tui, "read_log_tail"), \
+                 patch.object(tui, "refresh_platforms"), \
+                 patch.object(tui, "refresh_health"), \
+                 patch.object(tui.SYNC, "last_records", return_value=[]), \
+                 patch.object(tui.C, "load_config", return_value={}), \
+                 patch.object(tui, "draw", side_effect=fake_draw), \
+                 patch.object(tui, "update_clock", side_effect=fake_clock), \
+                 patch.object(tui.time, "time", side_effect=lambda: now[0]):
+                tui._run(_IdleScreen())
+        finally:
+            tui.state.clear()
+            tui.state.update(orig_state)
+
+        self.assertEqual(drawn_msgs, [("saved!", 105.0), ("", 0)])
+        self.assertEqual(clocks, [102.0, 108.0])
+
 
 # ------------------------------------------------------------------ web UI
 

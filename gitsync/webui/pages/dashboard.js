@@ -267,7 +267,8 @@
                 "✓ done — this route is now on the timer; the dashboard shows the next run.";
             }
             refresh();
-          }
+          },
+          onLost: clearWizSpin
         });
       }).catch(function (e) {
         if (e && e.status === 409) G.toast(e.error || "a sync is already running", "warn");
