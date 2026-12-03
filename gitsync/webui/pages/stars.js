@@ -43,7 +43,9 @@
       document.getElementById("s-list").innerHTML = G.errorBox(e);
     });
 
-    document.getElementById("s-reload").addEventListener("click", loadStars);
+    document.getElementById("s-reload").addEventListener("click", function () {
+      loadStars(true);
+    });
     document.getElementById("s-copy").addEventListener("click", function () {
       G.busy(this, copy);
     });
@@ -61,7 +63,7 @@
     }).join("");
   }
 
-  function loadStars() {
+  function loadStars(force) {
     var host0 = document.getElementById("s-list");
     if (!state.source) {
       state.stars = [];
@@ -71,7 +73,8 @@
       return;
     }
     host0.innerHTML = G.loading("reading stars…");
-    G.api("GET", "/api/stars?platform=" + encodeURIComponent(state.source))
+    G.api("GET", "/api/stars?platform=" + encodeURIComponent(state.source) +
+      (force ? "&refresh=1" : ""))
       .then(function (d) {
         state.stars = d.stars || []; state.loaded = true; renderStars();
       }).catch(function (e) {

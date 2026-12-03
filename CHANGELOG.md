@@ -4,6 +4,37 @@ All notable changes to gitsync are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.24] - 2026-12-03
+
+### Startup, API & TUI Performance + Web UI Polish
+- **Stale-while-revalidate & startup warm-up (`web.py`)**: Added server startup
+  cache warm-up (`_warm_from_disk()`, `_warm_startup()`), persisted sanitized
+  platform/health snapshots, single-flight background refresh (`_cached_swr()`),
+  and 60s caches for `/api/repos` and `/api/stars`. Cold/reopen `/api/platforms`
+  and `/api/health` responses now return immediately (~1–2 ms) instead of
+  blocking 5–19 s on live remote probes.
+- **HTTP keep-alive, gzip & ETag (`platforms.py`, `web.py`)**: Replaced one-shot
+  `urllib` connections in `_http()` with a thread-safe keep-alive `http.client`
+  connection pool with `Accept-Encoding: gzip`; added in-memory static asset
+  caching, `ETag` / `304 Not Modified`, and `gzip` compression for Web UI assets
+  and JSON responses.
+- **Fast local & platform probes (`platforms.py`)**: Replaced per-repo
+  `git rev-parse` / `git rev-list --count --all` subprocesses in
+  `LocalPlatform.list_repos()` with pure-Python bare/empty repository detection
+  (reducing 57-repo local listing from ~2.1 s to a few ms warm); added fast
+  header-based GitLab `repo_count()` (`simple=true&per_page=1`, `x-total`) and
+  pooled HTTPS fast path for `gh` auth tokens with full `gh` fallback.
+- **Parallel checks & tail reads (`tokencheck.py`, `scheduler.py`, `sync.py`, `tui.py`, `web.py`)**:
+  Parallelized `TK.check()` and `sync.verify()` remote probes; combined
+  scheduler status and next-run into one `systemctl show` query
+  (`status_and_next()`); cached `route_state.json` and `records.json` by
+  `(mtime_ns, size)`; and switched unfiltered log tail reads to EOF seeking.
+- **Instant TUI open & smoother Web UI (`tui.py`, `webui/`)**: Restored
+  stale-ok probe & non-secret health/scheduler caches on TUI frame 1,
+  deduplicated Dashboard boot `/api/status` calls, added a `Refresh` button on
+  Platforms, aligned `repos.js` auto-compare with the server cache TTL, and
+  added motion-safe card entrance polish and `saturate` top-bar blur.
+
 ## [2.1.23] - 2026-12-03
 
 ### Notification delivery, formatting and validation

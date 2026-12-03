@@ -11,15 +11,21 @@
                 : '<span class="badge bad">FAIL</span>';
   }
 
+  var _pollTimer = null;
+
   function render(main) {
     main.innerHTML =
       G.bar("Platforms", "…",
+        '<button class="btn" id="plat-refresh-btn" type="button">Refresh</button>' +
         '<a class="btn" href="settings.html#scopes">Token scopes</a>' +
         '<button class="btn" id="gh-login-btn">Sign in with GitHub</button>' +
         '<button class="btn primary" id="add-btn">Add platform</button>', "plats-sub") +
       '<div id="form-host"></div>' +
       '<section class="card"><div id="plats-table">' + G.loading() + "</div></section>" +
       '<div id="gh-modal-host"></div>';
+    document.getElementById("plat-refresh-btn").addEventListener("click", function () {
+      G.busy(this, function () { return load(true); });
+    });
     document.getElementById("add-btn").addEventListener("click", function () {
       state.showForm = true; state.editing = null; state.formType = "github";
       renderForm();
@@ -28,16 +34,21 @@
     document.getElementById("gh-login-btn").addEventListener("click", function () {
       startGitHubLogin("");
     });
-    load();
+    load(false);
   }
 
-  function load() {
-    G.api("GET", "/api/platforms").then(function (d) {
+  function load(force) {
+    return G.api("GET", "/api/platforms" + (force ? "?refresh=1" : "")).then(function (d) {
       state.list = d.platforms || [];
       var live = state.list.filter(function (r) { return r.enabled && r.ok; }).length;
       var sub = document.getElementById("plats-sub");
-      if (sub) sub.textContent = state.list.length + " sites, " + live + " connected";
+      if (sub) sub.textContent = state.list.length + " sites, " + live + " connected" +
+        (d.refreshing ? " · updating…" : "");
       renderTable();
+      clearTimeout(_pollTimer);
+      if (d.refreshing) {
+        _pollTimer = setTimeout(function () { load(false); }, 1800);
+      }
     }).catch(function (e) {
       document.getElementById("plats-table").innerHTML = G.errorBox(e);
     });

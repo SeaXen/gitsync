@@ -175,7 +175,10 @@ def _probe(name, p):
         count = "?"
         if ok and p.get("enabled", True):
             try:
-                count = str(len(plat.list_repos()))
+                if hasattr(plat, "repo_count"):
+                    count = str(plat.repo_count())
+                else:
+                    count = str(len(plat.list_repos()))
             except Exception:
                 count = "?"
         rate = getattr(plat, "rate_limit_info", lambda: None)()
@@ -196,20 +199,20 @@ def _probe_cache_file():
     return os.path.join(C.DATA_DIR, "probe_cache.json")
 
 
-def load_probe_cache():
-    """(rows, age_seconds) from the last probe, if it is still fresh.
+def load_probe_cache(allow_stale=False):
+    """(rows, age_seconds) from the last probe, if available.
 
-    Probing four sites costs ~2.7s (mostly the gh CLI at ~0.7s a call), so
-    every TUI start used to show "loading..." for that long. A fresh cache
-    paints real numbers immediately and the background refresh corrects
-    them; `R` forces a refresh. The age travels with the data so the
-    "counts: Ns old" line stays honest about how old the numbers are.
+    Probing four sites costs seconds on network calls, so starting from a
+    fresh (or stale, when allow_stale=True on frame 1) cache paints real
+    numbers immediately while the background refresh corrects them; `R` forces
+    a refresh. The age travels with the data so the "counts: Ns/Nm" line
+    stays honest about how old the numbers are.
     """
     try:
         with open(_probe_cache_file()) as f:
             data = json.load(f)
         age = time.time() - data.get("at", 0)
-        if age < PROBE_TTL:
+        if allow_stale or age < PROBE_TTL:
             return [tuple(r) for r in (data.get("rows") or [])], age
     except (OSError, ValueError):
         pass
@@ -231,8 +234,8 @@ def save_probe_cache(rows):
 
 def _refresh_platforms_inner():
     state["counts_age"] = time.time()   # advance first: hung calls can't re-arm
-    cached, age = load_probe_cache()
-    if cached:
+    cached, age = load_probe_cache(allow_stale=True)
+    if cached and not state["platforms"]:
         state["platforms"] = cached     # paint now, correct in the background
         state["counts_age"] = time.time() - (age or 0)
         state["dirty"] = True
@@ -283,19 +286,36 @@ _log_cache = {"key": None, "lines": []}
 
 
 def read_log_tail(n=150):
-    """last n log lines, cached by (mtime, size, n).
+    """last n log lines, cached by (mtime, size, n) and read from EOF.
 
-    The Log tab called this on every frame, which re-read the whole file
-    (up to the 2 MB rotation cap) each time.
+    The Log tab and dashboard read this regularly; seeking backwards from EOF
+    avoids reading and splitting the full 2 MB file into strings.
     """
     try:
-        st = os.stat(C.log_file())
+        path = C.log_file()
+        st = os.stat(path)
         key = (st.st_mtime_ns, st.st_size, n)
         if _log_cache["key"] == key:
             state["log_tail"] = _log_cache["lines"]
             return
-        with open(C.log_file()) as f:
-            lines = f.read().splitlines()[-n:]
+        with open(path, "rb") as f:
+            size = st.st_size
+            if size == 0 or n <= 0:
+                lines = []
+            else:
+                chunk_size = max(32768, n * 256)
+                pos = max(0, size - chunk_size)
+                while True:
+                    f.seek(pos)
+                    raw = f.read(size - pos)
+                    if pos == 0 or raw.count(b"\n") > n:
+                        break
+                    chunk_size *= 2
+                    pos = max(0, size - chunk_size)
+                text = raw.decode("utf-8", errors="replace")
+                if pos > 0 and "\n" in text:
+                    text = text.split("\n", 1)[1]
+                lines = text.splitlines()[-n:]
         _log_cache["key"] = key
         _log_cache["lines"] = lines
         if lines != state.get("log_tail"):
@@ -2002,9 +2022,15 @@ def status_line(cfg=None):
     sched = C.setting(cfg, "schedule", "hourly")
     is_paused = C.setting(cfg, "paused", False)
     sync_txt = "PAUSED" if is_paused else ("YES" if state["syncing"] else "no")
-    age = int(time.time() - state["counts_age"])
-    age_txt = "loading..." if not state["platforms"] else (
-        "%ds" % age if age < 3600 else "stale")
+    age = max(0, int(time.time() - state["counts_age"]))
+    if not state["platforms"]:
+        age_txt = "loading..."
+    elif age < 60:
+        age_txt = "%ds" % age
+    elif age < 3600:
+        age_txt = "%dm" % (age // 60)
+    else:
+        age_txt = "stale"
     return (" %s  sync: %s  schedule: %s  counts: %s "
             % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                sync_txt,
@@ -3747,6 +3773,67 @@ _health_lock = threading.Lock()
 _health_busy = threading.Lock()
 
 
+def _health_cache_file():
+    return os.path.join(C.DATA_DIR, "health_cache.json")
+
+
+def _load_health_cache():
+    """paint last-known non-secret health and scheduler text on frame 1."""
+    try:
+        with open(_health_cache_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    def _cp(n):
+        try:
+            return curses.color_pair(n)
+        except Exception:
+            return 0
+
+    tok_txt = str(data.get("tok_txt") or "")
+    disk_txt = str(data.get("disk_txt") or "")
+    wh_txt = str(data.get("wh_txt") or "")
+    sched_txt = str(data.get("sched_txt") or "")
+    if sched_txt and _status_cache["txt"] == "checking...":
+        _status_cache["txt"] = sched_txt
+    with _health_lock:
+        if tok_txt:
+            _health["tok_txt"] = tok_txt
+            low = tok_txt.lower()
+            _health["tok_attr"] = (
+                _cp(4) if ("expired" in low or "critical" in low)
+                else (_cp(2) if "healthy" in low else _cp(3))
+            )
+        if disk_txt:
+            _health["disk_txt"] = disk_txt
+            m = re.search(r"disk (\d+)%", disk_txt)
+            pct = int(m.group(1)) if m else 0
+            _health["disk_attr"] = (
+                _cp(4) if pct > 90 else (_cp(3) if pct > 75 else _cp(2))
+            )
+        if wh_txt:
+            _health["wh_txt"] = wh_txt
+            _health["wh_attr"] = _cp(2) if "live" in wh_txt else 0
+
+
+def _save_health_cache(tok_txt, disk_txt, wh_txt):
+    try:
+        C.ensure_dirs()
+        sched = _status_cache.get("txt")
+        payload = {
+            "at": time.time(),
+            "tok_txt": tok_txt,
+            "disk_txt": disk_txt,
+            "wh_txt": wh_txt,
+            "sched_txt": "" if sched == "checking..." else str(sched or ""),
+        }
+        C.atomic_write_text(_health_cache_file(), json.dumps(payload), 0o600)
+    except OSError:
+        pass
+
+
 def refresh_health(force=False):
     """token expiry + hub size + webhook state, off the draw path.
 
@@ -3801,6 +3888,7 @@ def refresh_health(force=False):
             _health.update(tok_txt=tok_txt, tok_attr=tok_attr,
                            disk_txt=disk_txt, disk_attr=disk_attr,
                            wh_txt=wh_txt, wh_attr=wh_attr)
+        _save_health_cache(tok_txt, disk_txt, wh_txt)
         state["dirty"] = True
     finally:
         _health_busy.release()
@@ -4314,8 +4402,16 @@ def _run(stdscr):
     elif os.environ.get("NO_COLOR"):
         apply_theme()
     read_log_tail()
-    state["records"] = SYNC.last_records(10)
+    recs12 = SYNC.last_records(12)
+    state["records"] = recs12[-10:]
+    _DRAW_CACHE["records_12"] = (time.time(), recs12)
     _cfg = C.load_config()
+    _DRAW_CACHE["config"] = (time.time(), _cfg)
+    _cached_rows, _cached_age = load_probe_cache(allow_stale=True)
+    if _cached_rows:
+        state["platforms"] = _cached_rows
+        state["counts_age"] = time.time() - (_cached_age or 0)
+    _load_health_cache()
     state["routes"] = [(r.get("name"), r.get("source"),
                         list(r.get("targets", [])),
                         r.get("include") or [], r.get("exclude") or [],

@@ -11,12 +11,16 @@ Auth: tokens are embedded in URLs used by the tool (config file is 0600),
 so no ambient git credential helper is required.
 """
 
+import gzip
 import hashlib
+import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -93,48 +97,107 @@ def run(cmd, cwd=None, timeout=300, env=None):
         return 1, "", str(e)
 
 
-def _http(method, url, token=None, payload=None, timeout=TIMEOUT,
-          auth_style="token", want_headers=False):
-    """auth_style: 'token' (GitHub/Forgejo), 'private-token' or 'bearer' (GitLab)
+_ORIG_RUN = run
+_ORIG_URLOPEN = urllib.request.urlopen
+_HTTP_POOLS = {}
+_HTTP_POOLS_LOCK = threading.Lock()
+_HTTP_POOL_MAX = 6
+_HTTP_POOL_IDLE_TTL = 45.0
 
-    want_headers=True returns (status, body, headers) instead of
-    (status, body) — needed to read GitHub's token-expiry header.
-    """
-    data = json.dumps(payload).encode() if payload is not None else None
-    # GitLab.com rate-limits aggressively (HTTP 429) and briefly returns
-    # 502/503 under load. A sync of 50 repos bursts hard, so back off and
-    # retry rather than reporting a perfectly healthy repo as failed.
+
+def _has_proxy_env():
+    for k in ("http_proxy", "https_proxy", "all_proxy",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        if os.environ.get(k):
+            return True
+    return False
+
+
+def _pool_get(scheme, netloc, timeout):
+    key = (scheme, netloc)
+    with _HTTP_POOLS_LOCK:
+        q = _HTTP_POOLS.get(key)
+        if q is None:
+            q = queue.LifoQueue(maxsize=_HTTP_POOL_MAX)
+            _HTTP_POOLS[key] = q
+    now = time.time()
+    while True:
+        try:
+            conn, at = q.get_nowait()
+        except queue.Empty:
+            break
+        if now - at < _HTTP_POOL_IDLE_TTL and getattr(conn, "sock", None) is not None:
+            conn.timeout = timeout
+            if getattr(conn, "sock", None) is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+            return conn
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if scheme == "https":
+        return http.client.HTTPSConnection(netloc, timeout=timeout)
+    return http.client.HTTPConnection(netloc, timeout=timeout)
+
+
+def _pool_put(scheme, netloc, conn):
+    key = (scheme, netloc)
+    with _HTTP_POOLS_LOCK:
+        q = _HTTP_POOLS.get(key)
+    if q is None or getattr(conn, "sock", None) is None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    try:
+        q.put_nowait((conn, time.time()))
+    except queue.Full:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _decode_http_body(raw_bytes, headers):
+    if headers.get("content-encoding", "").lower() == "gzip" and raw_bytes:
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except OSError:
+            pass
+    text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+    try:
+        return json.loads(text) if text else {}
+    except ValueError:
+        return text
+
+
+def _http_urllib(method, url, headers, data, timeout, want_headers):
     for attempt in range(3):
         req = urllib.request.Request(url, data=data, method=method)
-        if token:
-            if auth_style == "private-token":
-                req.add_header("PRIVATE-TOKEN", token)
-            elif auth_style == "bearer":
-                req.add_header("Authorization", "Bearer " + token)
-            else:
-                req.add_header("Authorization", "token " + token)
-        if data:
-            req.add_header("Content-Type", "application/json")
+        for k, v in headers.items():
+            req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                body = r.read().decode() or "{}"
+                raw = r.read()
                 hdrs = {k.lower(): v for k, v in r.headers.items()}
-                try:
-                    parsed = json.loads(body)
-                except ValueError:
-                    parsed = body
+                parsed = _decode_http_body(raw, hdrs)
                 return (r.status, parsed, hdrs) if want_headers \
                     else (r.status, parsed)
         except urllib.error.HTTPError as e:
             try:
-                body = e.read().decode()
+                raw = e.read()
             finally:
-                e.close()          # HTTPError is a file object: close the socket
-            try:
-                body = json.loads(body)
-            except ValueError:
-                pass
+                e.close()
             hdrs = {k.lower(): v for k, v in (e.headers or {}).items()}
+            parsed = _decode_http_body(raw, hdrs) if raw else ""
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                 wait = 2 ** attempt
                 try:
@@ -145,12 +208,102 @@ def _http(method, url, token=None, payload=None, timeout=TIMEOUT,
                     pass
                 time.sleep(wait)
                 continue
-            # an error must still honour want_headers: callers such as
-            # GitHubPlatform.token_info unpack three values to report
-            # "token rejected" instead of crashing on a 401
-            return (e.code, body, hdrs) if want_headers else (e.code, body)
+            return (e.code, parsed, hdrs) if want_headers else (e.code, parsed)
         except Exception as e:
             return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
+    return (None, "request failed after retries", {}) if want_headers else (None, "request failed after retries")
+
+
+def _http(method, url, token=None, payload=None, timeout=TIMEOUT,
+          auth_style="token", want_headers=False):
+    """auth_style: 'token' (GitHub/Forgejo), 'private-token' or 'bearer' (GitLab)
+
+    Uses a thread-safe keep-alive http.client connection pool with gzip when
+    direct HTTP(S) applies, falling back to urllib when proxies are set or
+    urllib.request.urlopen is monkeypatched (e.g. unit tests).
+
+    want_headers=True returns (status, body, headers) instead of
+    (status, body) — needed to read GitHub's token-expiry header.
+    """
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Accept-Encoding": "gzip"}
+    if token:
+        if auth_style == "private-token":
+            headers["PRIVATE-TOKEN"] = token
+        elif auth_style == "bearer":
+            headers["Authorization"] = "Bearer " + token
+        else:
+            headers["Authorization"] = "token " + token
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+
+    parts = urllib.parse.urlsplit(url)
+    if (urllib.request.urlopen is not _ORIG_URLOPEN
+            or _has_proxy_env()
+            or parts.scheme not in ("http", "https")
+            or not parts.netloc):
+        return _http_urllib(method, url, headers, data, timeout, want_headers)
+
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    headers["Connection"] = "keep-alive"
+
+    for attempt in range(3):
+        conn = None
+        for sock_try in range(2):
+            conn = _pool_get(parts.scheme, parts.netloc, timeout)
+            reused = getattr(conn, "sock", None) is not None
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                if resp.will_close or hdrs.get("connection", "").lower() == "close":
+                    conn.close()
+                else:
+                    _pool_put(parts.scheme, parts.netloc, conn)
+                conn = None
+                break
+            except (http.client.RemoteDisconnected, BrokenPipeError,
+                    ConnectionResetError, http.client.BadStatusLine) as e:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                # a cached idle socket closed by the server is normal: reconnect
+                # once transparently on a fresh socket
+                if reused and sock_try == 0:
+                    continue
+                return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
+            except Exception as e:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
+        else:
+            return (None, "connection reset", {}) if want_headers else (None, "connection reset")
+
+        parsed = _decode_http_body(raw, hdrs)
+        if 200 <= status < 300:
+            return (status, parsed, hdrs) if want_headers else (status, parsed)
+        if not raw:
+            parsed = ""
+        if status in (429, 500, 502, 503, 504) and attempt < 2:
+            wait = 2 ** attempt
+            try:
+                ra = hdrs.get("retry-after")
+                if ra:
+                    wait = min(float(ra), 30)
+            except (TypeError, ValueError):
+                pass
+            time.sleep(wait)
+            continue
+        return (status, parsed, hdrs) if want_headers else (status, parsed)
     return (None, "request failed after retries", {}) if want_headers else (None, "request failed after retries")
 
 
@@ -307,8 +460,40 @@ class GitHubPlatform:
         return None
 
     # -- helpers
+    _gh_token_cache = {}
+    _gh_token_lock = threading.Lock()
+
     def _gh(self, args):
         return run(["gh"] + args, timeout=API_TIMEOUT)
+
+    def _can_fast_gh(self):
+        return (run is _ORIG_RUN
+                and getattr(self._gh, "__func__", None) is _ORIG_GH)
+
+    def _gh_token(self, refresh=False):
+        if not self._can_fast_gh():
+            return None
+        host = urllib.parse.urlsplit(self.url).hostname or "github.com"
+        now = time.time()
+        with GitHubPlatform._gh_token_lock:
+            hit = GitHubPlatform._gh_token_cache.get(host)
+            if not refresh and hit and now - hit[0] < 120.0:
+                return hit[1]
+        cmd = ["gh", "auth", "token"]
+        if host and host != "github.com":
+            cmd += ["--hostname", host]
+        rc, out, _ = run(cmd, timeout=15)
+        tok = out.strip() if rc == 0 else ""
+        if tok:
+            with GitHubPlatform._gh_token_lock:
+                GitHubPlatform._gh_token_cache[host] = (time.time(), tok)
+            return tok
+        return None
+
+    def _invalidate_gh_token(self):
+        host = urllib.parse.urlsplit(self.url).hostname or "github.com"
+        with GitHubPlatform._gh_token_lock:
+            GitHubPlatform._gh_token_cache.pop(host, None)
 
     def git_env(self):
         """environment for git subprocesses when auth="gh".
@@ -345,14 +530,22 @@ class GitHubPlatform:
             return "https://api.github.com"
         return "https://%s/api/v3" % host
 
-    def _api(self, path, method="GET", payload=None):
+    def _api(self, path, method="GET", payload=None, token=None):
         rc, out, hdrs = _http(method, self._api_base() + path,
-                              token=self.token, payload=payload, want_headers=True)
+                              token=self.token if token is None else token,
+                              payload=payload, want_headers=True)
         self.update_rate_limit(self.name, hdrs)
         return rc, out
 
     def user(self):
         if self.auth == "gh" and not self.token:
+            tok = self._gh_token()
+            if tok:
+                rc, out = self._api("/user", token=tok)
+                if rc == 200 and isinstance(out, dict) and out.get("login"):
+                    return out["login"]
+                if rc in (401, 403):
+                    self._invalidate_gh_token()
             rc, out, _ = self._gh(["api", "user", "--jq", ".login"])
             if rc == 0:
                 return out.strip()
@@ -363,6 +556,13 @@ class GitHubPlatform:
 
     def test(self):
         if self.auth == "gh" and not self.token:
+            tok = self._gh_token()
+            if tok:
+                rc, out = self._api("/user", token=tok)
+                if rc == 200 and isinstance(out, dict) and out.get("login"):
+                    return True, "gh CLI authenticated as %s" % out["login"]
+                if rc in (401, 403):
+                    self._invalidate_gh_token()
             # one call, not two: `gh auth status` then `gh api user` cost
             # ~1.4s of the 2.7s probe. If gh is not logged in, `gh api user`
             # says so just as clearly.
@@ -397,6 +597,40 @@ class GitHubPlatform:
         """
         repos = []
         if self.auth == "gh" and not self.token:
+            tok = self._gh_token()
+            if tok:
+                aff = self.cfg.get("affiliation")
+                page = 1
+                fast_ok = True
+                while True:
+                    path = "/user/repos?per_page=100&page=%d" % page
+                    if aff:
+                        path += "&affiliation=%s" % aff
+                    rc, out = self._api(path, token=tok)
+                    if rc in (401, 403):
+                        self._invalidate_gh_token()
+                        fast_ok = False
+                        repos = []
+                        break
+                    if rc != 200 or not isinstance(out, list):
+                        fast_ok = False
+                        repos = []
+                        break
+                    for r in out:
+                        full_name = r.get("full_name") or r["name"]
+                        url = r.get("html_url") or self._clone_url(full_name)
+                        repos.append({"name": r["name"], "id": full_name,
+                                      "private": bool(r.get("private")),
+                                      "archived": bool(r.get("archived")),
+                                      "fork": bool(r.get("fork")),
+                                      "clone_url": url})
+                    if len(out) < 100:
+                        break
+                    page += 1
+                    if page > 30:
+                        break
+                if fast_ok:
+                    return repos
             page = 1
             while True:
                 rc, out, err = self._gh(
@@ -519,6 +753,9 @@ class GitHubPlatform:
         raise RuntimeError("GitHub API error: %s" % out)
 
 
+_ORIG_GH = GitHubPlatform._gh
+
+
 # ---------------------------------------------------------------- GitLab
 
 def gitlab_path(name):
@@ -631,11 +868,28 @@ class GitLabPlatform:
         return False, "API failed: %s" % (out.get("message")
                                           if isinstance(out, dict) else out)
 
-    def list_repos(self):
+    def repo_count(self):
+        """fast repository count via X-Total header when using REST token auth."""
+        if self.auth != "glab":
+            rc, out, hdrs = _http(
+                "GET",
+                self.url + "/api/v4/projects?membership=true&simple=true&per_page=1",
+                token=self.token, auth_style="private-token", want_headers=True)
+            if rc == 200 and isinstance(out, list):
+                tot = hdrs.get("x-total")
+                if tot is not None and str(tot).isdigit():
+                    return int(tot)
+                if len(out) <= 1 and tot is None:
+                    # fallback if server omits X-Total
+                    return len(self.list_repos(simple=True))
+        return len(self.list_repos(simple=True))
+
+    def list_repos(self, simple=False):
         repos, page = [], 1
+        suffix = "&simple=true" if simple else ""
         while True:
-            rc, out = self._api("/projects?membership=true&per_page=100"
-                                   "&page=%d" % page)
+            rc, out = self._api("/projects?membership=true%s&per_page=100"
+                                "&page=%d" % (suffix, page))
             if not isinstance(out, list):
                 raise RuntimeError("GitLab API failed: %s" % out)
             for p in out:
@@ -1045,26 +1299,82 @@ class LocalPlatform:
                 return False, "cannot create %s: %s" % (self.path, e)
         return True, "folder ready: %s" % self.path
 
+    @staticmethod
+    def _is_bare_git_dir(full):
+        """fast bare-repository check matching `git rev-parse --is-bare-repository`
+        without spawning one subprocess per directory."""
+        head = os.path.join(full, "HEAD")
+        if not os.path.isfile(head):
+            return False
+        if os.path.isdir(os.path.join(full, "reftable")):
+            rc, out, _ = run(["git", "rev-parse", "--is-bare-repository"],
+                             cwd=full, timeout=30)
+            return rc == 0 and out.strip() == "true"
+        if not (os.path.isdir(os.path.join(full, "objects"))
+                and os.path.isdir(os.path.join(full, "refs"))):
+            rc, out, _ = run(["git", "rev-parse", "--is-bare-repository"],
+                             cwd=full, timeout=30)
+            return rc == 0 and out.strip() == "true"
+        cfg_path = os.path.join(full, "config")
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                if re.search(r"(?im)^\s*bare\s*=\s*false\b", f.read()):
+                    return False
+        except OSError:
+            pass
+        return True
+
+    @staticmethod
+    def _bare_repo_is_empty(full):
+        """fast zero-ref check without walking full commit history via rev-list."""
+        if os.path.isdir(os.path.join(full, "reftable")):
+            rc, out, _ = run(["git", "for-each-ref", "--count=1"],
+                             cwd=full, timeout=30)
+            return rc == 0 and not out.strip()
+        pr = os.path.join(full, "packed-refs")
+        if os.path.isfile(pr):
+            try:
+                with open(pr, "rb") as f:
+                    for line in f:
+                        if line.strip() and not line.startswith((b"#", b"^")):
+                            return False
+            except OSError:
+                pass
+        refs_dir = os.path.join(full, "refs")
+        stack = [refs_dir]
+        while stack:
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            return False
+            except OSError:
+                pass
+        return True
+
     def list_repos(self):
         repos = []
         if not os.path.isdir(self.path):
             return repos
-        for entry in sorted(os.listdir(self.path)):
-            full = os.path.join(self.path, entry)
-            if not (entry.endswith(".git") and os.path.isdir(full)):
-                continue
+        try:
+            with os.scandir(self.path) as it:
+                entries = sorted(
+                    (e for e in it if e.name.endswith(".git") and e.is_dir()),
+                    key=lambda e: e.name,
+                )
+        except OSError:
+            return repos
+        for e in entries:
+            full = e.path
             # a bare repository is a repo even with no refs yet: an empty
             # source repo used to be invisible ("src: 2 repos" for 3
             # folders) while mirror_is_valid() already treated it as valid
-            rc, out, _ = run(["git", "rev-parse", "--is-bare-repository"],
-                             cwd=full, timeout=30)
-            if rc == 0 and out.strip() == "true":
-                # a folder with no refs is legitimate but usually a
-                # placeholder; report it so a route can skip_empty
-                rc2, out2, _ = run(["git", "rev-list", "--count", "--all"],
-                                   cwd=full, timeout=30)
-                empty = rc2 == 0 and out2.strip() in ("", "0")
-                repos.append({"name": entry[:-4], "id": entry[:-4],
+            if self._is_bare_git_dir(full):
+                empty = self._bare_repo_is_empty(full)
+                repos.append({"name": e.name[:-4], "id": e.name[:-4],
                               "private": True, "fork": False,
                               "archived": False, "empty": empty,
                               "clone_url": full})

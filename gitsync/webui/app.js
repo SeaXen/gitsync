@@ -803,8 +803,10 @@
     }, 15000);
   }
 
+  var _statusPromise = null;
+
   function refreshStatus() {
-    api("GET", "/api/status").then(function (s) {
+    var p = api("GET", "/api/status").then(function (s) {
       var v = document.getElementById("side-version");
       if (v) v.textContent = "gitsync " + s.version;
       pausedNow = !!s.paused;
@@ -828,20 +830,29 @@
         if (dryBtn) { dryBtn.disabled = false; dryBtn.title = "Dry run"; }
         if (syncBtn) { syncBtn.disabled = false; syncBtn.title = "Sync now"; }
       }
-      if (s.paused) { setStatus("PAUSED · all syncs suspended", "warn"); return; }
-      if (s.syncing) { setStatus("syncing…", "live"); return; }
+      if (s.paused) { setStatus("PAUSED · all syncs suspended", "warn"); return s; }
+      if (s.syncing) { setStatus("syncing…", "live"); return s; }
       if (s.has_runnable_routes === false) {
         setStatus("idle · no runnable routes");
-        return;
+        return s;
       }
       var next = s.next_run ? " · next " + s.next_run : "";
       if (s.stale && s.stale.stale) {
         // a configuration that will never sync should not look idle
         setStatus("idle · sync overdue" + next, "warn");
-        return;
+        return s;
       }
       setStatus("idle · " + s.schedule + next);
-    }).catch(function () { setStatus("offline"); });
+      return s;
+    }).catch(function (err) { setStatus("offline"); throw err; });
+    _statusPromise = p;
+    p.then(function () { if (_statusPromise === p) _statusPromise = null; },
+           function () { if (_statusPromise === p) _statusPromise = null; });
+    return p;
+  }
+
+  function getStatus() {
+    return _statusPromise || refreshStatus();
   }
 
   window.Gitsync = {
@@ -852,7 +863,7 @@
     watchJob: watchJob, showLogin: showLogin, renderShell: renderShell,
     el: el, bar: bar, field: field, select: select, loading: loading,
     emptyState: emptyState, errorBox: errorBox, startSync: startSync,
-    onSync: onSync, refreshStatus: refreshStatus, collapsible: collapsible,
+    onSync: onSync, refreshStatus: refreshStatus, getStatus: getStatus, collapsible: collapsible,
     theme: themeMode, setTheme: setTheme, cycleTheme: cycleTheme,
     themeLabel: function (m) { return THEME_LABEL[m] || m; },
     shortcutsHelp: shortcutsHelp,

@@ -203,29 +203,33 @@ def uninstall_systemd(system=False):
     return True
 
 
-def timer_status():
+def _timer_props():
+    """read systemd timer properties in a single `systemctl show` call."""
     if not systemd_installed():
         return None
     # ask the scope that actually has the unit: a user unit is invisible to
     # the system manager
     user = (user_systemd_installed()
             and not os.path.exists(os.path.join(SYSTEMD_DIR, TIMER)))
-    # `list-timers` is a fixed-width table, so a non-tty call returns the
-    # NEXT/LEFT/LAST/PASSED columns glued into one unreadable line. `show`
-    # gives stable key=value properties instead.
     props = ("ActiveState", "NextElapseUSecRealtime",
              "LastTriggerUSecRealtime", "Result")
     r = _sh(["systemctl"] + (["--user"] if user else []) +
             ["show", TIMER, "-p", ",".join(props)])
     if r.returncode != 0:
-        return "installed (status unavailable)"
+        return {}
     vals = {}
     for line in r.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             vals[k.strip()] = v.strip()
+    return vals
+
+
+def _format_timer_status(vals):
+    if vals is None:
+        return None
     if not vals:
-        return "installed"
+        return "installed (status unavailable)" if vals == {} else "installed"
     parts = [vals.get("ActiveState") or "installed"]
     nxt = vals.get("NextElapseUSecRealtime")
     if nxt:
@@ -237,6 +241,20 @@ def timer_status():
     if result and result not in ("success", ""):
         parts.append("result %s" % result)
     return ", ".join(parts)
+
+
+def timer_status():
+    return _format_timer_status(_timer_props())
+
+
+def status_and_next():
+    """(status_str, next_run_str) using a single systemctl/cron query."""
+    if systemd_installed():
+        vals = _timer_props()
+        st = "systemd timer: %s" % (_format_timer_status(vals) or "active")
+        nxt = (vals or {}).get("NextElapseUSecRealtime") or None
+        return st, nxt
+    return status(), next_run()
 
 
 def _cron_field(field, lo, hi):

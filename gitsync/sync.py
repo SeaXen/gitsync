@@ -1143,6 +1143,8 @@ def _plan_repo(repo, source, targets, mode):
 
 
 ROUTE_STATE_FILE = "route_state.json"
+_ROUTE_STATE_CACHE = {"key": None, "data": {}}
+_RECORDS_CACHE = {"key": None, "data": []}
 
 
 def _route_state_path():
@@ -1151,9 +1153,19 @@ def _route_state_path():
 
 
 def _load_route_state():
+    path = _route_state_path()
     try:
-        with open(_route_state_path()) as f:
-            return json.load(f)
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+        if _ROUTE_STATE_CACHE["key"] == key:
+            return dict(_ROUTE_STATE_CACHE["data"])
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _ROUTE_STATE_CACHE["key"] = key
+            _ROUTE_STATE_CACHE["data"] = data
+            return dict(data)
+        return {}
     except (OSError, ValueError):
         return {}
 
@@ -1164,6 +1176,7 @@ def _save_route_state(state):
     last-run time."""
     try:
         C.atomic_write_text(_route_state_path(), json.dumps(state), 0o600)
+        _ROUTE_STATE_CACHE["key"] = None
     except OSError:
         pass
 
@@ -1844,6 +1857,7 @@ def _record(summary):
             json.dump(records, f, indent=2)
         os.replace(tmp, C.records_file())
         os.chmod(C.records_file(), 0o600)   # failure text can name a remote
+        _RECORDS_CACHE["key"] = None
     except OSError:
         pass
 
@@ -1852,9 +1866,17 @@ def _record(summary):
 
 def last_records(n=10):
     try:
-        if os.path.exists(C.records_file()):
-            with open(C.records_file(), "r", encoding="utf-8") as rf:
-                return json.load(rf)[-n:]
+        path = C.records_file()
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+        if _RECORDS_CACHE["key"] == key:
+            return list(_RECORDS_CACHE["data"][-n:]) if n > 0 else []
+        with open(path, "r", encoding="utf-8") as rf:
+            data = json.load(rf)
+        if isinstance(data, list):
+            _RECORDS_CACHE["key"] = key
+            _RECORDS_CACHE["data"] = data
+            return list(data[-n:]) if n > 0 else []
     except (OSError, ValueError):
         pass
     return []
@@ -1940,6 +1962,8 @@ def verify(cfg, route_name=None, log_fn=None):
         # target — checking it reported a permanent, harmless NO MIRROR
         repos, _skipped = route_selection(cfg, route, repos)
         log("verifying %d repo(s) on route '%s'" % (len(repos), rname))
+        checks = []
+        target_items = list(peers.items())
         for repo in repos:
             name = repo.get("name")
             hub = mirror_path(repo, source.ptype)
@@ -1949,9 +1973,18 @@ def verify(cfg, route_name=None, log_fn=None):
                              "target": "-", "state": "no-mirror"})
                 continue
             hub_refs = {r: v for r, v in hub_refs.items() if _tracked(r)}
-            for tname, tgt in peers.items():
-                url = tgt.repo_url(repo)
-                refs, err = _refs_remote(url)
+            for tname, tgt in target_items:
+                checks.append((repo, name, hub_refs, tname, tgt.repo_url(repo)))
+        if checks:
+            probe_results = [None] * len(checks)
+            workers = min(8, max(1, len(checks)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(_refs_remote, url): idx
+                        for idx, (_repo, _nm, _hr, _tn, url) in enumerate(checks)}
+                for f in as_completed(futs):
+                    probe_results[futs[f]] = f.result()
+            for (_repo, name, hub_refs, tname, _url), (refs, err) in zip(
+                    checks, probe_results):
                 if refs is None:
                     rows.append({"route": rname, "repo": name,
                                  "target": tname, "state": "unreachable",

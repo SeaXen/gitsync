@@ -693,6 +693,24 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 self.assertEqual(
                     page.locator(".toast", has_text="settings saved").count(), 0
                 )
+
+                # 9. Dashboard boot deduplicates /api/status (single call per load)
+                #    and Platforms explicit Refresh button hits /api/platforms?refresh=1.
+                status_calls = []
+                page.on("request", lambda req: status_calls.append(req.url)
+                        if req.url.endswith("/api/status") else None)
+                page.goto(f"{base}/index.html")
+                page.wait_for_load_state("networkidle")
+                self.assertEqual(len(status_calls), 1)
+
+                page.goto(f"{base}/platforms.html")
+                page.wait_for_load_state("networkidle")
+                expect(page.locator("#plat-refresh-btn")).to_be_visible()
+                with page.expect_response(
+                    lambda r: "/api/platforms?refresh=1" in r.url
+                ) as ref_resp:
+                    page.locator("#plat-refresh-btn").click()
+                self.assertEqual(ref_resp.value.status, 200)
             finally:
                 if ctx is not None:
                     try:

@@ -7,6 +7,7 @@ tokens do not expire, and Bitbucket does not expose it — those report
 """
 
 import os
+import threading
 from datetime import datetime, timedelta
 
 from . import platforms as P
@@ -62,18 +63,19 @@ def check(cfg, warn_days=None):
         except Exception:
             warn_days = DEFAULT_WARN_DAYS
 
-    out = []
-    for name, pcfg in (cfg.get("platforms") or {}).items():
-        if not pcfg.get("enabled"):
-            continue
+    enabled = [(name, pcfg) for name, pcfg in (cfg.get("platforms") or {}).items()
+               if pcfg.get("enabled")]
+    if not enabled:
+        return []
+
+    def _one(name, pcfg):
         entry = {"platform": name, "type": pcfg.get("type", "local")}
         try:
             plat = P.make(name, pcfg)
             info = plat.token_info()
         except Exception as e:
             entry.update(level="unknown", note="check failed: %s" % e)
-            out.append(entry)
-            continue
+            return entry
 
         exp = info.get("expires_at")
         days = days_left(exp)
@@ -108,8 +110,22 @@ def check(cfg, warn_days=None):
         else:
             entry["level"] = "ok-no-expiry"
             entry["note"] = info.get("note") or "no expiry set"
-        out.append(entry)
-    return out
+        return entry
+
+    if len(enabled) == 1:
+        return [_one(*enabled[0])]
+
+    out = [None] * len(enabled)
+    threads = []
+    for i, (name, pcfg) in enumerate(enabled):
+        def _worker(idx=i, n=name, p=pcfg):
+            out[idx] = _one(n, p)
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return [r for r in out if r is not None]
 
 
 def bad(results):

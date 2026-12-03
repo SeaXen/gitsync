@@ -203,7 +203,7 @@
         state.cmp = mine;
         renderMatrix();
       }
-      if (!d.cached || d.age_sec > 120 || !state.cmpMap[state.cmpRoute]) {
+      if (!d.cached || d.age_sec > 280 || !state.cmpMap[state.cmpRoute]) {
         runCompare(null, { silent: true });
       }
     }).catch(function () { runCompare(null, { silent: true }); });

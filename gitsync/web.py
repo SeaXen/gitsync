@@ -35,6 +35,7 @@ Security model (the config holds platform tokens, so this is the priority):
     traversal); config writes are serialized and atomic
 """
 
+import gzip
 import hashlib
 import hmac
 import html
@@ -347,6 +348,48 @@ def _redactor():
 _cache = {"sched": ("unknown", 0.0), "next": (None, 0.0), "health": (None, 0.0),
           "platforms": (None, 0.0)}
 _cache_lock = threading.Lock()
+_disk_cache_lock = threading.Lock()
+_swr_inflight = set()
+_static_cache = {}
+_static_cache_lock = threading.Lock()
+
+
+def _disk_cache_path():
+    return os.path.join(C.DATA_DIR, "web_probe_cache.json")
+
+
+def _persist_cache_entry(key, val):
+    if key not in ("platforms", "health"):
+        return
+    with _disk_cache_lock:
+        try:
+            path = _disk_cache_path()
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError):
+                data = {}
+            data[key] = {"at": time.time(), "val": val}
+            C.atomic_write_text(path, json.dumps(data), 0o600)
+        except OSError:
+            pass
+
+
+def _warm_from_disk():
+    try:
+        with open(_disk_cache_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    with _cache_lock:
+        for k in ("platforms", "health"):
+            entry = data.get(k)
+            if isinstance(entry, dict) and "val" in entry:
+                _cache[k] = (entry["val"], float(entry.get("at") or 1.0))
 
 
 def _cached(key, ttl, fn, default=None):
@@ -367,19 +410,89 @@ def _cached(key, ttl, fn, default=None):
     return val
 
 
+def _refresh_swr_bg(key, fn, default=None, persist=False):
+    with _cache_lock:
+        if key in _swr_inflight:
+            return
+        _swr_inflight.add(key)
+
+    def _run():
+        try:
+            try:
+                val = fn()
+            except Exception:
+                val = default
+            with _cache_lock:
+                _cache[key] = (val, time.time())
+            if persist and val is not None:
+                _persist_cache_entry(key, val)
+        finally:
+            with _cache_lock:
+                _swr_inflight.discard(key)
+
+    threading.Thread(target=_run, daemon=True, name="swr-%s" % key).start()
+
+
+def _cached_swr(key, ttl, fn, default=None, force=False, persist=False):
+    """stale-while-revalidate: serve stale entry immediately in <1ms and refresh
+    in a single-flight background thread unless cold or `force=True`."""
+    now = time.time()
+    if not force:
+        with _cache_lock:
+            entry = _cache.get(key)
+            if entry is not None:
+                val, at = entry
+                if at and now - at < ttl:
+                    return val, False
+                if at:
+                    _need_bg = key not in _swr_inflight
+                else:
+                    _need_bg = False
+            else:
+                _need_bg = False
+                val, at = None, 0.0
+        if at:
+            if _need_bg:
+                _refresh_swr_bg(key, fn, default=default, persist=persist)
+            return val, key in _swr_inflight
+    try:
+        val = fn()
+    except Exception:
+        val = default
+    with _cache_lock:
+        _cache[key] = (val, time.time())
+    if persist and val is not None:
+        _persist_cache_entry(key, val)
+    return val, False
+
+
 def _invalidate(*keys):
     """drop cached probes after a mutation so the next GET is fresh."""
     with _cache_lock:
         for key in keys:
             _cache.pop(key, None)
+            prefix = key + ":"
+            for ck in [k for k in _cache if str(k).startswith(prefix)]:
+                _cache.pop(ck, None)
+
+
+def _refresh_sched_pair():
+    st, nxt = S.status_and_next()
+    now = time.time()
+    with _cache_lock:
+        _cache["sched"] = (st or "unknown", now)
+        _cache["next"] = (nxt, now)
+    return st or "unknown", nxt
 
 
 def _cached_scheduler():
-    return _cached("sched", 15, lambda: _safe(S.status, "unknown"), "unknown")
+    val, _ = _cached_swr("sched", 30, lambda: _refresh_sched_pair()[0], "unknown")
+    return val
 
 
 def _cached_next_run():
-    return _cached("next", 15, lambda: _safe(S.next_run, None), None)
+    val, _ = _cached_swr("next", 30, lambda: _refresh_sched_pair()[1], None)
+    return val
 
 
 def _safe(fn, default):
@@ -581,6 +694,7 @@ def _remember_job_result(job):
     elif job.kind in ("sync", "fix", "restore", "mirror"):
         _CMP_CACHE["at"] = 0.0
         _CMP_CACHE["data"] = None
+        _invalidate("repos_list", "platforms", "hub_size")
         _drop_health_cache()
 
 
@@ -783,7 +897,14 @@ def _probe(name, p):
         count = None
         if ok and p.get("enabled"):
             try:
-                count = len(plat.list_repos())
+                if hasattr(plat, "repo_count"):
+                    count = plat.repo_count()
+                else:
+                    repos = plat.list_repos()
+                    count = len(repos)
+                    key = "repos_list:%s:%s" % (name, C.CONFIG_FILE)
+                    with _cache_lock:
+                        _cache[key] = (repos, time.time())
             except Exception:
                 count = None
     except Exception as e:
@@ -1031,6 +1152,25 @@ def make_handler():
         def _send(self, code, body_bytes, ctype, extra=None):
             try:
                 extra = extra or {}
+                head_only = getattr(self, "_head_only", False)
+                already_enc = any(k.lower() == "content-encoding" for k in extra)
+                pre_gz = extra.pop("_pre_gz", None)
+                can_gz = (
+                    not head_only
+                    and not already_enc
+                    and code == 200
+                    and (ctype.startswith("text/")
+                         or ctype.startswith("application/json")
+                         or ctype.startswith("application/javascript"))
+                    and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                )
+                use_gz = False
+                if can_gz and pre_gz is not None:
+                    body_bytes = pre_gz
+                    use_gz = True
+                elif can_gz and len(body_bytes) >= 512:
+                    body_bytes = gzip.compress(body_bytes, compresslevel=5)
+                    use_gz = True
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body_bytes)))
@@ -1038,6 +1178,10 @@ def make_handler():
                 # (static assets say no-cache, JSON says no-store)
                 self.send_header("Cache-Control",
                                  extra.get("Cache-Control", "no-store"))
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                if ctype.startswith(("text/", "application/json", "application/javascript")):
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Security-Policy", CSP)
@@ -1051,7 +1195,7 @@ def make_handler():
                 # HEAD must advertise the same Content-Length but send no
                 # body: proxies and uptime checks probe with HEAD, and a
                 # 501 there reads as "the service is broken"
-                if not getattr(self, "_head_only", False):
+                if not head_only and body_bytes:
                     self.wfile.write(body_bytes)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
@@ -1255,7 +1399,13 @@ def make_handler():
             full = os.path.realpath(os.path.join(root, clean))
             if full != root and not full.startswith(root + os.sep):
                 return self._err(403, "forbidden")
-            if not os.path.isfile(full):
+            try:
+                st = os.stat(full)
+                is_file = os.path.isfile(full)
+            except OSError:
+                is_file = False
+                st = None
+            if not is_file:
                 # a browser navigation gets a page; fetch()/curl still gets
                 # the JSON error (they do not ask for text/html)
                 accept = self.headers.get("Accept") or ""
@@ -1266,12 +1416,36 @@ def make_handler():
                                                 html.escape(path)).encode(),
                         "text/html; charset=utf-8")
                 return self._err(404, "not found")
-            ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-            if ctype.startswith("text/"):
-                ctype += "; charset=utf-8"
-            with open(full, "rb") as f:
-                body = f.read()
-            self._send(200, body, ctype, {"Cache-Control": "no-cache"})
+            cache_key = (full, st.st_mtime_ns, st.st_size)
+            with _static_cache_lock:
+                cached = _static_cache.get(cache_key)
+            if cached is None:
+                ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype in ("application/javascript",):
+                    ctype += "; charset=utf-8"
+                with open(full, "rb") as f:
+                    body = f.read()
+                etag = '"%s"' % hashlib.sha256(body).hexdigest()[:16]
+                gz_body = (gzip.compress(body, compresslevel=6)
+                           if len(body) >= 512 and (
+                               ctype.startswith("text/")
+                               or ctype.startswith("application/javascript")
+                               or ctype.startswith("application/json"))
+                           else None)
+                cached = (body, gz_body, etag, ctype)
+                with _static_cache_lock:
+                    if len(_static_cache) > 64:
+                        _static_cache.clear()
+                    _static_cache[cache_key] = cached
+            body, gz_body, etag, ctype = cached
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == etag or etag in [x.strip() for x in inm.split(",")]):
+                self._send(304, b"", ctype, {"Cache-Control": "no-cache", "ETag": etag})
+                return
+            extra = {"Cache-Control": "no-cache", "ETag": etag}
+            if gz_body is not None:
+                extra["_pre_gz"] = gz_body
+            self._send(200, body, ctype, extra)
 
         # ---- SSE ----
         def _sse(self, job):
@@ -1831,14 +2005,17 @@ def h_github_device_poll(handler):
 
 
 def h_platforms(handler):
+    qs = handler._qs()
     cfg = C.load_config()
-    if (handler._qs().get("probe") or [None])[0] == "0":
+    if (qs.get("probe") or [None])[0] == "0":
         rows = [_public_platform(n, p)
                 for n, p in (cfg.get("platforms") or {}).items()]
         return handler._json({"platforms": rows})
-    rows = _cached("platforms", 15,
-                   lambda: _probe_all(C.load_config()), [])
-    handler._json({"platforms": rows})
+    force = (qs.get("refresh") or [None])[0] == "1"
+    rows, refreshing = _cached_swr(
+        "platforms", 60, lambda: _probe_all(C.load_config()), [],
+        force=force, persist=True)
+    handler._json({"platforms": rows, "refreshing": bool(refreshing)})
 
 
 def h_platform_add(handler):
@@ -1966,6 +2143,7 @@ def h_platform_test(handler, name):
         ok, info = P.make(name, p).test()
     except Exception as e:
         ok, info = False, str(e)[:120]
+    _invalidate("platforms", "health")
     handler._json({"ok": bool(ok), "info": _redactor().redact(info or "")})
 
 
@@ -1986,7 +2164,8 @@ def h_platform_toggle(handler, name):
 
 def h_repos(handler):
     cfg = C.load_config()
-    name = (handler._qs().get("platform") or [None])[0]
+    qs = handler._qs()
+    name = (qs.get("platform") or [None])[0]
     if not name:
         routes = C.routes(cfg)
         name = routes[0]["source"] if routes else None
@@ -1995,13 +2174,25 @@ def h_repos(handler):
     p = C.platform(cfg, name)
     if not p:
         return handler._err(404, "no such platform: %s" % name)
-    try:
-        repos = P.make(name, p).list_repos()
-    except Exception as e:
-        return handler._err(502, "cannot list %s: %s"
-                            % (name, _redactor().redact(str(e)[:160])))
-    q = (handler._qs().get("q") or [""])[0].lower()
-    forks = (handler._qs().get("forks") or [None])[0] == "1"
+    refresh = (qs.get("refresh") or [None])[0] == "1"
+    cache_key = "repos_list:%s:%s" % (name, C.CONFIG_FILE)
+    now = time.time()
+    repos = None
+    if not refresh:
+        with _cache_lock:
+            hit = _cache.get(cache_key)
+            if hit and hit[1] and (now - hit[1]) < 60:
+                repos = hit[0]
+    if repos is None:
+        try:
+            repos = P.make(name, p).list_repos()
+        except Exception as e:
+            return handler._err(502, "cannot list %s: %s"
+                                % (name, _redactor().redact(str(e)[:160])))
+        with _cache_lock:
+            _cache[cache_key] = (repos, time.time())
+    q = (qs.get("q") or [""])[0].lower()
+    forks = (qs.get("forks") or [None])[0] == "1"
     ptype = p.get("type")
     out = []
     for r in repos:
@@ -2279,18 +2470,30 @@ def h_route_resume(handler, name):
 
 def h_stars(handler):
     cfg = C.load_config()
-    name = (handler._qs().get("platform") or [None])[0]
+    qs = handler._qs()
+    name = (qs.get("platform") or [None])[0]
     if not name:
         routes = C.routes(cfg)
         name = routes[0]["source"] if routes else None
     p = C.platform(cfg, name) if name else None
     if not p:
         return handler._err(404, "no platform to read stars from")
-    try:
-        rows = ST.starred(P.make(name, p))
-    except Exception as e:
-        return handler._err(502, "cannot read stars on %s: %s"
-                            % (name, _redactor().redact(str(e)[:160])))
+    refresh = (qs.get("refresh") or [None])[0] == "1"
+    cache_key = "stars:%s:%s" % (name, C.CONFIG_FILE)
+    rows = None
+    if not refresh:
+        with _cache_lock:
+            hit = _cache.get(cache_key)
+            if hit and hit[1] and (time.time() - hit[1]) < 60:
+                rows = hit[0]
+    if rows is None:
+        try:
+            rows = ST.starred(P.make(name, p))
+        except Exception as e:
+            return handler._err(502, "cannot read stars on %s: %s"
+                                % (name, _redactor().redact(str(e)[:160])))
+        with _cache_lock:
+            _cache[cache_key] = (rows, time.time())
     handler._json({"platform": name,
                    "stars": [{"name": n, "url": u} for n, u in rows]})
 
@@ -2312,7 +2515,51 @@ def h_stars_copy(handler):
     t = ST.copy_stars(cfg, source, targets,
                       dry_run=bool(b.get("dry_run")), only=only,
                       log=lambda m: lines.append(_redactor().redact(m)))
+    _invalidate("stars")
     handler._json({"ok": True, "summary": t, "log": lines})
+
+
+def _tail_log_lines(path, tail):
+    """read the last `tail` lines by seeking from EOF, while still counting
+    total lines cleanly without splitting the entire file into strings."""
+    lines = []
+    total = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size == 0:
+                return [], 0
+            # count newlines in 256 KB chunks
+            f.seek(0)
+            nl = 0
+            last_byte = b""
+            while True:
+                buf = f.read(262144)
+                if not buf:
+                    break
+                nl += buf.count(b"\n")
+                last_byte = buf[-1:]
+            total = nl + (1 if last_byte != b"\n" else 0)
+            if tail <= 0:
+                return [], total
+            # read trailing chunks until we hold >= tail lines
+            chunk_size = max(65536, tail * 256)
+            pos = max(0, size - chunk_size)
+            while True:
+                f.seek(pos)
+                raw = f.read(size - pos)
+                if pos == 0 or raw.count(b"\n") > tail:
+                    break
+                chunk_size *= 2
+                pos = max(0, size - chunk_size)
+            text = raw.decode("utf-8", errors="replace")
+            if pos > 0 and "\n" in text:
+                text = text.split("\n", 1)[1]
+            lines = text.splitlines()[-tail:]
+    except OSError:
+        return [], 0
+    return lines, total
 
 
 def h_log(handler):
@@ -2322,16 +2569,18 @@ def h_log(handler):
     except ValueError:
         raise _Http(400, "tail must be a number")
     q = (handler._qs().get("q") or [""])[0].lower()
-    lines = []
-    try:
-        with open(C.log_file()) as f:
-            lines = f.read().splitlines()
-    except OSError:
-        pass
-    total = len(lines)
-    if q:
+    if not q:
+        lines, total = _tail_log_lines(C.log_file(), tail)
+    else:
+        lines = []
+        try:
+            with open(C.log_file(), encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            pass
+        total = len(lines)
         lines = [l for l in lines if q in l.lower()]
-    lines = lines[-tail:] if tail > 0 else []
+        lines = lines[-tail:] if tail > 0 else []
     handler._json({"lines": [_redactor().redact(l) for l in lines],
                    "total": total, "shown": len(lines)})
 
@@ -2637,41 +2886,50 @@ def h_scopes(handler):
     handler._json({"scopes": out})
 
 
+def _compute_health():
+    cfg = C.load_config()
+    try:
+        tok = TK.check(cfg)
+        tokens = [{"platform": t["platform"], "type": t.get("type"),
+                   "level": t.get("level"), "note": t.get("note", ""),
+                   "days_left": t.get("days_left"),
+                   "expires_at": t.get("expires_at")} for t in tok]
+        tok_summary = TK.summary(tok)
+        tok_bad = bool(TK.bad(tok))
+    except Exception:
+        tokens, tok_summary, tok_bad = [], "tokens: unknown", False
+    disk = {"mirrors": 0, "size": 0, "free": None, "total": None,
+            "pct": None}
+    try:
+        ms = DK.mirrors()
+        free, tot = DK.fs_free(C.MIRROR_DIR)
+        disk["mirrors"] = len(ms)
+        disk["size"] = sum(m[2] for m in ms)
+        disk["free"], disk["total"] = free, tot
+        if tot:
+            disk["pct"] = int(100.0 * (tot - free) / tot)
+        with _cache_lock:
+            _cache["hub_size"] = (
+                {"mirrors": disk["mirrors"], "bytes": disk["size"]},
+                time.time(),
+            )
+    except Exception:
+        pass
+    wh = {"secret_set": bool(WH.get_secret()),
+          "active": S.webhooks_active()}
+    return {"tokens": tokens, "token_summary": tok_summary,
+            "token_bad": tok_bad, "disk": disk, "webhooks": wh,
+            "disk_human": {"size": DK.human(disk["size"]),
+                           "free": DK.human(disk["free"]) if disk["free"]
+                           else None,
+                           "total": DK.human(disk["total"]) if disk["total"]
+                           else None}}
+
+
 def h_health(handler):
-    def compute():
-        cfg = C.load_config()
-        try:
-            tok = TK.check(cfg)
-            tokens = [{"platform": t["platform"], "type": t.get("type"),
-                       "level": t.get("level"), "note": t.get("note", ""),
-                       "days_left": t.get("days_left"),
-                       "expires_at": t.get("expires_at")} for t in tok]
-            tok_summary = TK.summary(tok)
-            tok_bad = bool(TK.bad(tok))
-        except Exception:
-            tokens, tok_summary, tok_bad = [], "tokens: unknown", False
-        disk = {"mirrors": 0, "size": 0, "free": None, "total": None,
-                "pct": None}
-        try:
-            ms = DK.mirrors()
-            free, tot = DK.fs_free(C.MIRROR_DIR)
-            disk["mirrors"] = len(ms)
-            disk["size"] = sum(m[2] for m in ms)
-            disk["free"], disk["total"] = free, tot
-            if tot:
-                disk["pct"] = int(100.0 * (tot - free) / tot)
-        except Exception:
-            pass
-        wh = {"secret_set": bool(WH.get_secret()),
-              "active": S.webhooks_active()}
-        return {"tokens": tokens, "token_summary": tok_summary,
-                "token_bad": tok_bad, "disk": disk, "webhooks": wh,
-                "disk_human": {"size": DK.human(disk["size"]),
-                               "free": DK.human(disk["free"]) if disk["free"]
-                               else None,
-                               "total": DK.human(disk["total"]) if disk["total"]
-                               else None}}
-    handler._json(_cached("health", 15, compute, {}))
+    force = (handler._qs().get("refresh") or [None])[0] == "1"
+    res, _ = _cached_swr("health", 60, _compute_health, {}, force=force, persist=True)
+    handler._json(res)
 
 
 def h_scheduler_install(handler):
@@ -2984,9 +3242,27 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def _warm_startup():
+    """pre-populate caches right after the server binds so first browser open is instant."""
+    try:
+        _refresh_sched_pair()
+    except Exception:
+        pass
+    try:
+        _cached_swr("platforms", 60, lambda: _probe_all(C.load_config()), [],
+                    force=True, persist=True)
+    except Exception:
+        pass
+    try:
+        _cached_swr("health", 60, _compute_health, {}, force=True, persist=True)
+    except Exception:
+        pass
+
+
 def serve(port=DEFAULT_PORT, bind=DEFAULT_BIND, allowed_hosts=None):
     token, generated = get_web_token()
     _redactor().reload()
+    _warm_from_disk()
     extra = set(h.lower() for h in (allowed_hosts or []))
     env_hosts = (os.environ.get("GITSYNC_ALLOWED_HOSTS") or "").split(",")
     extra |= {h.strip().lower() for h in env_hosts if h.strip()}
@@ -3035,6 +3311,7 @@ def serve(port=DEFAULT_PORT, bind=DEFAULT_BIND, allowed_hosts=None):
     else:
         _say("  sign in with the access token — or set a username & password "
              "in Settings (or: gitsync web --set-password USER)")
+    threading.Thread(target=_warm_startup, daemon=True, name="web-warmup").start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

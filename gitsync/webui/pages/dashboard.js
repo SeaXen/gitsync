@@ -276,8 +276,20 @@
       });
   }
 
+  var _platTimer = null;
+
+  function loadPlatforms() {
+    return G.api("GET", "/api/platforms").then(function (d) {
+      fillPlatforms(d); WIZ.plats = d.platforms || []; wizardCheck();
+      clearTimeout(_platTimer);
+      if (d.refreshing) {
+        _platTimer = setTimeout(loadPlatforms, 1800);
+      }
+    }).catch(fillPlatErr);
+  }
+
   function refresh() {
-    G.api("GET", "/api/status").then(function (s) {
+    G.getStatus().then(function (s) {
       WIZ.hasRunnableRoutes = s.has_runnable_routes;
       fillStatus(s);
       wizardCheck();
@@ -285,9 +297,7 @@
       var s = document.getElementById("dash-sub");
       if (s) s.textContent = G.apiError(e);
     });
-    G.api("GET", "/api/platforms").then(function (d) {
-      fillPlatforms(d); WIZ.plats = d.platforms || []; wizardCheck();
-    }).catch(fillPlatErr);
+    loadPlatforms();
     G.api("GET", "/api/history?n=40").then(fillLastRun).catch(function (e) {
       fillLastRun({ error: e });
     });

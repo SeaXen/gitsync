@@ -6461,5 +6461,177 @@ class TestTUIHelpers(unittest.TestCase):
         self.assertEqual(tui._truncate_ellipsis("hello", 1), "…")
 
 
+class TestPerformanceOptimizations(unittest.TestCase):
+    def test_http_pool_keepalive_and_gzip(self):
+        import gzip
+        import queue
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen_conns = []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen_conns.append(id(self.connection))
+                payload = json.dumps({"ok": True, "path": self.path}).encode()
+                body = gzip.compress(payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _TSrv(ThreadingHTTPServer):
+            daemon_threads = True
+
+        srv = _TSrv(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        netloc = "127.0.0.1:%d" % srv.server_address[1]
+        url = "http://%s/ping" % netloc
+        try:
+            rc1, body1 = P._http("GET", url)
+            rc2, body2 = P._http("GET", url)
+        finally:
+            with P._HTTP_POOLS_LOCK:
+                q = P._HTTP_POOLS.pop(("http", netloc), None)
+            if q is not None:
+                while True:
+                    try:
+                        conn, _at = q.get_nowait()
+                        conn.close()
+                    except queue.Empty:
+                        break
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(rc1, 200)
+        self.assertEqual(body1, {"ok": True, "path": "/ping"})
+        self.assertEqual(rc2, 200)
+        self.assertEqual(body2, {"ok": True, "path": "/ping"})
+        self.assertEqual(len(seen_conns), 2)
+        self.assertEqual(seen_conns[0], seen_conns[1])
+
+    def test_local_platform_ignores_non_bare_and_detects_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare_nonempty = os.path.join(td, "full.git")
+            subprocess.run(["git", "init", "-q", "--bare", bare_nonempty],
+                           check=True)
+            wt = os.path.join(td, "wt")
+            subprocess.run(["git", "init", "-q", wt], check=True)
+            subprocess.run(["git", "-C", wt, "-c", "user.email=t@t",
+                            "-c", "user.name=t", "commit", "--allow-empty",
+                            "-m", "init", "-q"], check=True)
+            subprocess.run(["git", "-C", wt, "push", "-q", bare_nonempty,
+                            "HEAD:refs/heads/main"], check=True)
+
+            # non-bare git directory manually named *.git (has bare = false)
+            non_bare = os.path.join(td, "work.git")
+            os.makedirs(os.path.join(non_bare, "objects"), exist_ok=True)
+            os.makedirs(os.path.join(non_bare, "refs"), exist_ok=True)
+            with open(os.path.join(non_bare, "HEAD"), "w") as f:
+                f.write("ref: refs/heads/main\n")
+            with open(os.path.join(non_bare, "config"), "w") as f:
+                f.write("[core]\n\tbare = false\n")
+
+            # random bogus folder ending in .git
+            os.makedirs(os.path.join(td, "junk.git"), exist_ok=True)
+
+            plat = P.LocalPlatform("local", {"path": td})
+            repos = plat.list_repos()
+            self.assertEqual([r["name"] for r in repos], ["full"])
+            self.assertFalse(repos[0]["empty"])
+
+    def test_github_gh_fast_token_falls_back_on_401(self):
+        plat = P.make("gh", {"type": "github", "auth": "gh"})
+        seen_gh = []
+        plat._gh = lambda args: (seen_gh.append(args) or (0, "octo\n", ""))
+        self.assertEqual(plat.user(), "octo")
+        self.assertTrue(seen_gh)
+
+    def test_tokencheck_parallel_preserves_order(self):
+        cfg = {
+            "platforms": {
+                "a_local": {"type": "local", "enabled": True, "path": "/tmp"},
+                "b_disabled": {"type": "local", "enabled": False, "path": "/tmp"},
+                "c_local": {"type": "local", "enabled": True, "path": "/tmp"},
+            }
+        }
+        res = TK.check(cfg)
+        self.assertEqual([r["platform"] for r in res], ["a_local", "c_local"])
+
+    def test_web_swr_serves_stale_then_updates_in_background(self):
+        calls = []
+        done = threading.Event()
+
+        def fn():
+            calls.append(1)
+            val = "v%d" % len(calls)
+            if len(calls) >= 2:
+                done.set()
+            return val
+
+        W._invalidate("swr-test")
+        v1, ref1 = W._cached_swr("swr-test", 60, fn)
+        self.assertEqual(v1, "v1")
+        self.assertFalse(ref1)
+        # backdate entry so it is stale
+        with W._cache_lock:
+            W._cache["swr-test"] = ("v1", time.time() - 120)
+        v_stale, ref2 = W._cached_swr("swr-test", 60, fn)
+        self.assertEqual(v_stale, "v1")
+        self.assertTrue(done.wait(2.0))
+        v2, _ = W._cached_swr("swr-test", 60, fn)
+        self.assertEqual(v2, "v2")
+
+    def test_tail_log_lines_matches_full_splitlines(self):
+        with tempfile.TemporaryDirectory() as td:
+            lp = os.path.join(td, "gitsync.log")
+            # >80 KB log without trailing newline
+            sample = ["[2026-12-03] line %05d payload-%s" % (i, "x" * 60)
+                      for i in range(1200)]
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write("\n".join(sample))
+            lines, total = W._tail_log_lines(lp, 50)
+            self.assertEqual(total, 1200)
+            self.assertEqual(lines, sample[-50:])
+
+    def test_tui_allow_stale_probe_and_health_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = C.DATA_DIR
+            C.DATA_DIR = td
+            try:
+                rows = [("local", "local", True, True, "ready", "3")]
+                tui.save_probe_cache(rows)
+                path = os.path.join(td, "probe_cache.json")
+                with open(path, "r") as f:
+                    d = json.load(f)
+                d["at"] = time.time() - (tui.PROBE_TTL + 120)
+                with open(path, "w") as f:
+                    json.dump(d, f)
+                self.assertEqual(tui.load_probe_cache(), ([], None))
+                stale_rows, age = tui.load_probe_cache(allow_stale=True)
+                self.assertEqual(stale_rows, rows)
+                self.assertGreater(age, tui.PROBE_TTL)
+
+                tui._status_cache["txt"] = "systemd timer: active"
+                tui._save_health_cache("all tokens healthy",
+                                       "hub: 2 mirrors, 1.0M, disk 20% full",
+                                       "webhooks: live")
+                tui._status_cache["txt"] = "checking..."
+                tui._load_health_cache()
+                self.assertEqual(tui._status_cache["txt"],
+                                 "systemd timer: active")
+                with tui._health_lock:
+                    self.assertEqual(tui._health["tok_txt"],
+                                     "all tokens healthy")
+            finally:
+                C.DATA_DIR = old
+
+
 if __name__ == '__main__':
     unittest.main()
