@@ -2950,9 +2950,12 @@ class TestTui(unittest.TestCase):
                 return self._keys.pop(0)
 
         called = []
+        btn1 = getattr(tui.curses, "BUTTON1_CLICKED", 0x4)
+        btn4 = getattr(tui.curses, "BUTTON4_PRESSED", 0x10000)
+        btn5 = getattr(tui.curses, "BUTTON5_PRESSED", 0x20000)
         mouse_events = [
-            (0, 0, 5, 0, tui.curses.BUTTON1_CLICKED),   # selects row 5 -> idx 2 ("three")
-            (0, 0, 0, 0, tui.curses.BUTTON4_PRESSED),   # wheel up -> idx 1 ("two")
+            (0, 0, 5, 0, btn1),   # selects row 5 -> idx 2 ("three")
+            (0, 0, 0, 0, btn4),   # wheel up -> idx 1 ("two")
         ]
         mwin = _MouseScreen(24, 80, [tui.curses.KEY_MOUSE, tui.curses.KEY_MOUSE, 10])
         items = [
@@ -2960,21 +2963,26 @@ class TestTui(unittest.TestCase):
             ("two", "", lambda: called.append("two")),
             ("three", "", lambda: called.append("three")),
         ]
-        with patch.object(tui.curses, "getmouse", side_effect=mouse_events), \
+        with patch.object(tui.curses, "BUTTON1_CLICKED", btn1, create=True), \
+             patch.object(tui.curses, "BUTTON4_PRESSED", btn4, create=True), \
+             patch.object(tui.curses, "BUTTON5_PRESSED", btn5, create=True), \
+             patch.object(tui.curses, "getmouse", side_effect=mouse_events), \
              patch.object(tui.curses, "color_pair", return_value=0):
             tui.menu(mwin, "TEST", items)
         self.assertEqual(called, ["two"])
 
         orig_search = tui.state.get("search")
         sv_events = [
-            (0, 0, 0, 0, tui.curses.BUTTON5_PRESSED),   # wheel down: 5 -> 8
-            (0, 0, 0, 0, tui.curses.BUTTON4_PRESSED),   # wheel up: 8 -> 5
+            (0, 0, 0, 0, btn5),   # wheel down: 5 -> 8
+            (0, 0, 0, 0, btn4),   # wheel up: 8 -> 5
         ]
         swin = _MouseScreen(10, 40, [tui.curses.KEY_MOUSE, tui.curses.KEY_MOUSE, ord("q")])
         lines = ["line %d" % i for i in range(30)]
         try:
             tui.state["search"] = ""
-            with patch.object(tui.curses, "getmouse", side_effect=sv_events), \
+            with patch.object(tui.curses, "BUTTON4_PRESSED", btn4, create=True), \
+                 patch.object(tui.curses, "BUTTON5_PRESSED", btn5, create=True), \
+                 patch.object(tui.curses, "getmouse", side_effect=sv_events), \
                  patch.object(tui.curses, "color_pair", return_value=0):
                 tui._scroll_view(swin, "VIEW", lines, start=5)
         finally:
