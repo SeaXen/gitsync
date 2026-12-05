@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -27,6 +28,49 @@ import urllib.parse
 import urllib.request
 
 TIMEOUT = 60
+
+
+def ssh_git_env(cfg, base_env=None):
+    """Apply per-platform SSH private key (GIT_SSH_COMMAND) when configured."""
+    raw = (cfg or {}).get("ssh_key") or ""
+    raw = str(raw).strip()
+    if not raw or any(ord(c) < 32 for c in raw):
+        return base_env
+    key_path = os.path.expanduser(raw)
+    env = dict(base_env if base_env is not None else os.environ)
+    env["GIT_SSH_COMMAND"] = "ssh -i %s -o IdentitiesOnly=yes -o BatchMode=yes" % shlex.quote(key_path)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _http_raw(method, url, token=None, data=None, headers=None, timeout=TIMEOUT,
+              auth_style="token", max_bytes=26214400):
+    """Fetch or upload raw bytes (release assets) with bounded memory."""
+    hdrs = dict(headers or {})
+    if token:
+        if auth_style == "private-token":
+            hdrs["PRIVATE-TOKEN"] = token
+        elif auth_style == "bearer":
+            hdrs["Authorization"] = "Bearer " + token
+        else:
+            hdrs["Authorization"] = "token " + token
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in hdrs.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            buf = r.read(max_bytes + 1)
+            if len(buf) > max_bytes:
+                return 413, b""
+            return r.status, buf
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(4096)
+        finally:
+            e.close()
+        return e.code, body
+    except Exception:
+        return None, b""
 
 
 def _short_text(err, limit=160):
@@ -496,16 +540,10 @@ class GitHubPlatform:
             GitHubPlatform._gh_token_cache.pop(host, None)
 
     def git_env(self):
-        """environment for git subprocesses when auth="gh".
-
-        The gh CLI already holds a token; this hands it to git through the
-        askpass helper at call time (never into a URL or the hub's config).
-        Without it, clone_url carries no credentials and no helper, so every
-        PRIVATE repo failed with "could not read Username" — git had nothing
-        to answer the prompt with and no terminal to ask on.
-        """
+        """environment for git subprocesses when auth="gh" or ssh_key is set."""
+        env = ssh_git_env(self.cfg)
         if self.auth != "gh" or self.token:
-            return None
+            return env
         helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "askpass.py")
         try:
@@ -513,7 +551,7 @@ class GitHubPlatform:
             helper = ensure_executable_helper(helper)
         except Exception:
             pass
-        env = dict(os.environ)
+        env = dict(env if env is not None else os.environ)
         env["GIT_ASKPASS"] = helper
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GITSYNC_ASKPASS_PROVIDER"] = "gh"
@@ -623,6 +661,8 @@ class GitHubPlatform:
                                       "private": bool(r.get("private")),
                                       "archived": bool(r.get("archived")),
                                       "fork": bool(r.get("fork")),
+                                      "description": r.get("description") or "",
+                                      "default_branch": r.get("default_branch") or "",
                                       "clone_url": url})
                     if len(out) < 100:
                         break
@@ -672,6 +712,8 @@ class GitHubPlatform:
                               "private": bool(r.get("private")),
                               "fork": bool(r.get("fork")),
                               "archived": bool(r.get("archived")),
+                              "description": r.get("description") or "",
+                              "default_branch": r.get("default_branch") or "",
                               "clone_url": self._clone_url(r["full_name"])})
             if len(out) < 100:
                 break
@@ -768,6 +810,126 @@ class GitHubPlatform:
                                % (out2.get("message") if isinstance(out2, dict)
                                   else out2))
         raise RuntimeError("GitHub API error: %s" % out)
+
+    def create_repo(self, name, private=False, description="", default_branch="",
+                    auto_init=False):
+        """Create a new GitHub repository with optional description & README."""
+        owner = self.owner or (self.user() or "")
+        if self.auth == "gh" and not self.token:
+            args = ["repo", "create", "%s/%s" % (owner, name),
+                    "--private" if private else "--public"]
+            if description:
+                args += ["--description", description]
+            if auto_init:
+                args.append("--add-readme")
+            rc2, _o, err2 = self._gh(args)
+            if rc2 != 0:
+                raise RuntimeError("GitHub create failed: " + _short_text(err2))
+            if default_branch and auto_init:
+                self.set_default_branch({"name": name}, default_branch)
+            return self._clone_url("%s/%s" % (owner, name))
+        payload = {
+            "name": name,
+            "private": bool(private),
+            "description": description or "",
+            "auto_init": bool(auto_init),
+        }
+        rc, out = self._api("/user/repos", "POST", payload)
+        if not isinstance(out, dict) or not out.get("full_name"):
+            raise RuntimeError("GitHub create failed: %s" % _api_error(out))
+        if default_branch and auto_init and out.get("default_branch") != default_branch:
+            self.set_default_branch({"name": name}, default_branch)
+        return self._clone_url(out["full_name"])
+
+    def update_repo_meta(self, repo, description=None, private=None,
+                         archived=None, default_branch=None):
+        """Update repository metadata (description, visibility, archived, default branch)."""
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        payload = {}
+        if description is not None:
+            payload["description"] = str(description)
+        if private is not None:
+            payload["private"] = bool(private)
+        if archived is not None:
+            payload["archived"] = bool(archived)
+        if default_branch:
+            payload["default_branch"] = str(default_branch)
+        if not payload:
+            return True, "nothing to update"
+        if not self.token and self.auth == "gh":
+            cmd = ["api", "-X", "PATCH", "repos/%s/%s" % (owner, qname)]
+            for k, v in payload.items():
+                if isinstance(v, bool):
+                    cmd += ["-F", "%s=%s" % (k, "true" if v else "false")]
+                else:
+                    cmd += ["-f", "%s=%s" % (k, v)]
+            rc, _o, err = self._gh(cmd)
+            return (True, "") if rc == 0 else (False, _short_text(err))
+        rc, out = self._api("/repos/%s/%s" % (owner, qname), "PATCH", payload)
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
+    def list_releases(self, repo):
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        tok = self._gh_token() if (self.auth == "gh" and not self.token) else self.token
+        rc, out = self._api("/repos/%s/%s/releases?per_page=50" % (owner, qname), token=tok)
+        if rc != 200 or not isinstance(out, list):
+            return []
+        rels = []
+        for r in out:
+            assets = []
+            for a in (r.get("assets") or []):
+                if a.get("browser_download_url") and a.get("name"):
+                    assets.append({
+                        "name": a["name"],
+                        "url": a["browser_download_url"],
+                        "size": int(a.get("size") or 0),
+                    })
+            rels.append({
+                "tag_name": r.get("tag_name") or "",
+                "name": r.get("name") or r.get("tag_name") or "",
+                "body": r.get("body") or "",
+                "prerelease": bool(r.get("prerelease")),
+                "draft": bool(r.get("draft")),
+                "assets": assets,
+            })
+        return rels
+
+    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token"):
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        tok = self._gh_token() if (self.auth == "gh" and not self.token) else self.token
+        tag = rel.get("tag_name") or ""
+        if not tag:
+            return False, "missing tag_name"
+        rc_ex, _ = self._api("/repos/%s/%s/releases/tags/%s"
+                             % (owner, qname, urllib.parse.quote(tag, safe="")), token=tok)
+        if rc_ex == 200:
+            return True, "exists"
+        rc, out = self._api("/repos/%s/%s/releases" % (owner, qname), "POST", {
+            "tag_name": tag,
+            "name": rel.get("name") or tag,
+            "body": rel.get("body") or "",
+            "prerelease": bool(rel.get("prerelease")),
+            "draft": bool(rel.get("draft")),
+        }, token=tok)
+        if rc not in (200, 201) or not isinstance(out, dict):
+            return False, _api_error(out)
+        up_url = (out.get("upload_url") or "").split("{", 1)[0]
+        if up_url:
+            for asset in (rel.get("assets") or []):
+                if asset.get("size", 0) > 25 * 1024 * 1024:
+                    continue
+                rc_dl, data = _http_raw("GET", asset["url"], token=src_token,
+                                        auth_style=src_auth_style)
+                if rc_dl == 200 and data:
+                    u = "%s?name=%s" % (up_url, urllib.parse.quote(asset["name"], safe=""))
+                    _http_raw("POST", u, token=tok, data=data,
+                              headers={"Content-Type": "application/octet-stream"})
+        return True, "created"
 
 
 _ORIG_GH = GitHubPlatform._gh
@@ -916,6 +1078,8 @@ class GitLabPlatform:
                               p.get("visibility") == "private",
                               "fork": bool(p.get("forked_from_project")),
                               "archived": bool(p.get("archived")),
+                              "description": p.get("description") or "",
+                              "default_branch": p.get("default_branch") or "",
                               "clone_url": self._url_with_token(
                                   p.get("http_url_to_repo"))})
             if len(out) < 100:
@@ -924,14 +1088,10 @@ class GitLabPlatform:
         return repos
 
     def git_env(self):
-        """environment for git subprocesses when auth=glab.
-
-        The token is read from `glab auth status -t` at call time by a tiny
-        helper, so it is never written into a remote URL (and so never into
-        a hub config file).
-        """
+        """environment for git subprocesses when auth=glab or ssh_key is set."""
+        env = ssh_git_env(self.cfg)
         if self.auth != "glab":
-            return None
+            return env
         helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "glab_askpass.py")
         try:
@@ -939,7 +1099,7 @@ class GitLabPlatform:
             helper = ensure_executable_helper(helper)
         except Exception:
             pass
-        env = dict(os.environ)
+        env = dict(env if env is not None else os.environ)
         env["GIT_ASKPASS"] = helper
         env["GITLAB_HOST"] = self.url
         return env
@@ -1128,6 +1288,95 @@ class GitLabPlatform:
         raise RuntimeError("GitLab create failed for '%s': %s"
                            % (path, _api_error(out)))
 
+    def create_repo(self, name, private=False, description="", default_branch="",
+                    auto_init=False):
+        path = gitlab_path(name)
+        ns_id = self.ns_id
+        if not ns_id:
+            rc, out = self._api("/namespaces")
+            login = self.user()
+            if isinstance(out, list) and out:
+                pick = next((ns for ns in out if login and ns.get("path") == login), None)
+                if pick is None:
+                    pick = next((ns for ns in out if ns.get("kind") == "user"), out[0])
+                ns_id = str(pick["id"])
+        payload = {
+            "name": name, "path": path,
+            "namespace_id": int(ns_id) if str(ns_id).isdigit() else ns_id,
+            "visibility": "private" if private else "public",
+            "description": description or "",
+            "initialize_with_readme": bool(auto_init),
+        }
+        if default_branch:
+            payload["default_branch"] = default_branch
+        rc, out = self._api("/projects", "POST", payload)
+        if isinstance(out, dict) and out.get("http_url_to_repo"):
+            return self._url_with_token(out["http_url_to_repo"])
+        raise RuntimeError("GitLab create failed for '%s': %s" % (path, _api_error(out)))
+
+    def update_repo_meta(self, repo, description=None, private=None,
+                         archived=None, default_branch=None):
+        project = self._project_id(repo)
+        if not project:
+            return False, "cannot resolve project"
+        payload = {}
+        if description is not None:
+            payload["description"] = str(description)
+        if private is not None:
+            payload["visibility"] = "private" if private else "public"
+        if default_branch:
+            payload["default_branch"] = str(default_branch)
+        if payload:
+            rc, out = self._api("/projects/%s" % project, "PUT", payload)
+            if rc not in (200, 201):
+                return False, _api_error(out)
+        if archived is True:
+            self._api("/projects/%s/archive" % project, "POST", {})
+        elif archived is False:
+            self._api("/projects/%s/unarchive" % project, "POST", {})
+        return True, ""
+
+    def list_releases(self, repo):
+        project = self._project_id(repo)
+        if not project:
+            return []
+        rc, out = self._api("/projects/%s/releases?per_page=50" % project)
+        if rc != 200 or not isinstance(out, list):
+            return []
+        rels = []
+        for r in out:
+            assets = []
+            for lk in ((r.get("assets") or {}).get("links") or []):
+                if lk.get("url") and lk.get("name"):
+                    assets.append({"name": lk["name"], "url": lk["url"], "size": 0})
+            rels.append({
+                "tag_name": r.get("tag_name") or "",
+                "name": r.get("name") or r.get("tag_name") or "",
+                "body": r.get("description") or "",
+                "prerelease": False,
+                "draft": False,
+                "assets": assets,
+            })
+        return rels
+
+    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token"):
+        project = self._project_id(repo)
+        tag = rel.get("tag_name") or ""
+        if not project or not tag:
+            return False, "missing project or tag"
+        rc_ex, _ = self._api("/projects/%s/releases/%s"
+                             % (project, urllib.parse.quote(tag, safe="")))
+        if rc_ex == 200:
+            return True, "exists"
+        rc, out = self._api("/projects/%s/releases" % project, "POST", {
+            "tag_name": tag,
+            "name": rel.get("name") or tag,
+            "description": rel.get("body") or "",
+        })
+        if rc in (200, 201):
+            return True, "created"
+        return False, _api_error(out)
+
 
 # ------------------------------------------------------- Forgejo / Gitea
 
@@ -1147,6 +1396,9 @@ class ForgejoPlatform:
     def _api(self, path, method="GET", payload=None):
         return _http(method, self.url + "/api/v1" + path,
                      token=self.token, payload=payload)
+
+    def git_env(self):
+        return ssh_git_env(self.cfg)
 
     def user(self):
         rc, out = self._api("/user")
@@ -1208,6 +1460,8 @@ class ForgejoPlatform:
                               "private": bool(r.get("private")),
                               "fork": bool(r.get("fork")),
                               "archived": bool(r.get("archived")),
+                              "description": r.get("description") or "",
+                              "default_branch": r.get("default_branch") or "",
                               "clone_url": self._push_url(
                                   owner, r["name"])})
             if len(out) < 50:
@@ -1303,6 +1557,109 @@ class ForgejoPlatform:
                            % (self.ptype,
                               out.get("message") if isinstance(out, dict) else out))
 
+    def create_repo(self, name, private=False, description="", default_branch="",
+                    auto_init=False):
+        owner = self.owner or (self.user() or "")
+        payload = {
+            "name": name,
+            "private": bool(private),
+            "description": description or "",
+            "auto_init": bool(auto_init),
+        }
+        if default_branch:
+            payload["default_branch"] = default_branch
+        rc, out = self._api("/user/repos", "POST", payload)
+        if isinstance(out, dict) and out.get("name"):
+            return self._push_url(owner, out["name"])
+        raise RuntimeError("%s create failed: %s" % (self.ptype, _api_error(out)))
+
+    def update_repo_meta(self, repo, description=None, private=None,
+                         archived=None, default_branch=None):
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        payload = {}
+        if description is not None:
+            payload["description"] = str(description)
+        if private is not None:
+            payload["private"] = bool(private)
+        if archived is not None:
+            payload["archived"] = bool(archived)
+        if default_branch:
+            payload["default_branch"] = str(default_branch)
+        if not payload:
+            return True, "nothing to update"
+        rc, out = self._api("/repos/%s/%s" % (owner, qname), "PATCH", payload)
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
+    def list_releases(self, repo):
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        rc, out = self._api("/repos/%s/%s/releases?limit=50" % (owner, qname))
+        if rc != 200 or not isinstance(out, list):
+            return []
+        rels = []
+        for r in out:
+            assets = []
+            for a in (r.get("assets") or []):
+                if a.get("browser_download_url") and a.get("name"):
+                    assets.append({
+                        "name": a["name"],
+                        "url": a["browser_download_url"],
+                        "size": int(a.get("size") or 0),
+                    })
+            rels.append({
+                "tag_name": r.get("tag_name") or "",
+                "name": r.get("name") or r.get("tag_name") or "",
+                "body": r.get("body") or "",
+                "prerelease": bool(r.get("prerelease")),
+                "draft": bool(r.get("draft")),
+                "assets": assets,
+            })
+        return rels
+
+    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token"):
+        owner = self.owner or (self.user() or "")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        tag = rel.get("tag_name") or ""
+        if not tag:
+            return False, "missing tag_name"
+        rc_ex, _ = self._api("/repos/%s/%s/releases/tags/%s"
+                             % (owner, qname, urllib.parse.quote(tag, safe="")))
+        if rc_ex == 200:
+            return True, "exists"
+        rc, out = self._api("/repos/%s/%s/releases" % (owner, qname), "POST", {
+            "tag_name": tag,
+            "name": rel.get("name") or tag,
+            "body": rel.get("body") or "",
+            "prerelease": bool(rel.get("prerelease")),
+            "draft": bool(rel.get("draft")),
+        })
+        if rc not in (200, 201) or not isinstance(out, dict) or not out.get("id"):
+            return False, _api_error(out)
+        rid = out["id"]
+        for asset in (rel.get("assets") or []):
+            if asset.get("size", 0) > 25 * 1024 * 1024:
+                continue
+            rc_dl, data = _http_raw("GET", asset["url"], token=src_token,
+                                    auth_style=src_auth_style)
+            if rc_dl == 200 and data:
+                boundary = "----gitsync-%d" % int(time.time() * 1000)
+                aname = os.path.basename(asset["name"]).replace('"', "_")
+                body = (
+                    ("--%s\r\nContent-Disposition: form-data; name=\"attachment\"; "
+                     "filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                     % (boundary, aname)).encode("utf-8")
+                    + data
+                    + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+                )
+                up = "%s/api/v1/repos/%s/%s/releases/%s/assets?name=%s" % (
+                    self.url, owner, qname, rid, urllib.parse.quote(aname, safe=""))
+                _http_raw("POST", up, token=self.token, data=body,
+                          headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+        return True, "created"
+
     def delete_repo(self, repo):
         """permanently delete a repository. Opt-in only (see sync.prune_repos):
         no sync path calls this unless the route names this target."""
@@ -1327,6 +1684,45 @@ class LocalPlatform:
         self.name = name
         self.cfg = cfg
         self.path = os.path.expanduser(cfg.get("path") or "")
+        self.local_mode = (cfg.get("local_mode") or "bare").lower()
+        self.local_layout = (cfg.get("local_layout") or "flat").lower()
+        if self.local_layout not in ("flat", "category", "owner"):
+            self.local_layout = "flat"
+
+    def _safe_seg(self, val):
+        s = re.sub(r"[^A-Za-z0-9._-]+", "-", (val or "").strip()).strip("-.")
+        if not s or s in (".", ".."):
+            return ""
+        return s[:64]
+
+    def _contained(self, *parts):
+        """Join inside self.path and reject any symlink escape outside root."""
+        root = os.path.realpath(self.path)
+        joined = os.path.join(root, *parts)
+        real_parent = os.path.realpath(os.path.dirname(joined))
+        if real_parent != root and not real_parent.startswith(root + os.sep):
+            raise ValueError("path escapes local platform root")
+        if os.path.islink(joined):
+            raise ValueError("symlink targets are rejected inside local storage")
+        return joined
+
+    def _repo_rel_dir(self, repo):
+        sub = []
+        if self.local_layout == "category":
+            c = self._safe_seg(repo.get("category") or "")
+            if c:
+                sub.append(c)
+        elif self.local_layout == "owner":
+            owner = (repo.get("owner") or "").strip()
+            if not owner and "/" in str(repo.get("id") or ""):
+                owner = str(repo.get("id")).rsplit("/", 1)[0]
+            o = self._safe_seg(owner)
+            if o:
+                sub.append(o)
+        return sub
+
+    def git_env(self):
+        return ssh_git_env(self.cfg)
 
     def user(self):
         return None
@@ -1401,30 +1797,140 @@ class LocalPlatform:
         repos = []
         if not os.path.isdir(self.path):
             return repos
-        try:
-            with os.scandir(self.path) as it:
-                entries = sorted(
-                    (e for e in it if e.name.endswith(".git") and e.is_dir()),
-                    key=lambda e: e.name,
-                )
-        except OSError:
-            return repos
-        for e in entries:
-            full = e.path
-            # a bare repository is a repo even with no refs yet: an empty
-            # source repo used to be invisible ("src: 2 repos" for 3
-            # folders) while mirror_is_valid() already treated it as valid
-            if self._is_bare_git_dir(full):
-                empty = self._bare_repo_is_empty(full)
-                repos.append({"name": e.name[:-4], "id": e.name[:-4],
-                              "private": True, "fork": False,
-                              "archived": False, "empty": empty,
-                              "clone_url": full})
+        root_real = os.path.realpath(self.path)
+        seen = set()
+
+        def _scan(cur_dir, cat_parts, depth):
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+            except OSError:
+                return
+            for e in entries:
+                full = e.path
+                if os.path.islink(full):
+                    continue
+                if e.name.endswith(".git") and self._is_bare_git_dir(full):
+                    empty = self._bare_repo_is_empty(full)
+                    rname = e.name[:-4]
+                    if rname in seen:
+                        continue
+                    seen.add(rname)
+                    repos.append({"name": rname, "id": rname,
+                                  "private": True, "fork": False,
+                                  "archived": False, "empty": empty,
+                                  "working": False,
+                                  "category": "/".join(cat_parts) if cat_parts else "",
+                                  "clone_url": full})
+                elif self.local_mode == "working" and not e.name.startswith(".") and os.path.isdir(os.path.join(full, ".git")):
+                    if e.name in seen:
+                        continue
+                    seen.add(e.name)
+                    rc_b, b_out, _ = run(["git", "-C", full, "symbolic-ref", "--quiet", "--short", "HEAD"], timeout=10)
+                    rc_s, s_out, _ = run(["git", "-C", full, "status", "--porcelain"], timeout=10)
+                    repos.append({"name": e.name, "id": e.name,
+                                  "private": True, "fork": False,
+                                  "archived": False, "empty": False,
+                                  "working": True,
+                                  "dirty": rc_s == 0 and bool(s_out.strip()),
+                                  "category": "/".join(cat_parts) if cat_parts else "",
+                                  "default_branch": b_out.strip() if rc_b == 0 else "",
+                                  "clone_url": full})
+                elif depth < 2 and not e.name.startswith(".") and os.path.realpath(full).startswith(root_real + os.sep):
+                    _scan(full, cat_parts + [e.name], depth + 1)
+
+        _scan(self.path, [], 0)
         return repos
+
+    def _find_existing_repo(self, rname, layout_parts):
+        """Find existing bare or working repo cleanly across flat or organized folders."""
+        fn = _fs_unique(rname)
+        cands = []
+        if layout_parts:
+            if self.local_mode == "working":
+                cands.append((self._contained(*layout_parts, fn), True))
+            cands.append((self._contained(*layout_parts, fn + ".git"), False))
+        if self.local_mode == "working":
+            cands.append((self._contained(fn), True))
+        cands.append((self._contained(fn + ".git"), False))
+        for p, is_work in cands:
+            if is_work and os.path.isdir(os.path.join(p, ".git")):
+                return p
+            if not is_work and os.path.isdir(p):
+                return p
+        return None
 
     def repo_url(self, repo):
         """expected URL without creating anything (read-only probing)"""
-        return os.path.join(self.path, _fs_unique(repo["name"]) + ".git")
+        parts = self._repo_rel_dir(repo)
+        found = self._find_existing_repo(repo["name"], parts)
+        if found:
+            return found
+        fn = _fs_unique(repo["name"])
+        return self._contained(*parts, fn + ".git") if parts else self._contained(fn + ".git")
+
+    def create_repo(self, name, private=False, description="", default_branch="",
+                    auto_init=False):
+        if not self.path:
+            raise RuntimeError("local platform has no path configured")
+        os.makedirs(self.path, exist_ok=True)
+        branch = (default_branch or "main").strip()
+        if self.local_mode == "working":
+            dest = os.path.join(self.path, _fs_unique(name))
+            if os.path.isdir(dest):
+                raise RuntimeError("folder already exists: %s" % dest)
+            rc, _, err = run(["git", "init", "-b", branch, dest], timeout=30)
+            if rc != 0:
+                rc, _, err = run(["git", "init", dest], timeout=30)
+                if rc != 0:
+                    raise RuntimeError("git init failed: %s" % err[:200])
+                run(["git", "-C", dest, "symbolic-ref", "HEAD", "refs/heads/" + branch], timeout=10)
+            if auto_init:
+                with open(os.path.join(dest, "README.md"), "w", encoding="utf-8") as f:
+                    f.write("# %s\n\n%s\n" % (name, description or ""))
+                run(["git", "-C", dest, "add", "README.md"], timeout=10)
+                run(["git", "-C", dest, "-c", "user.name=gitsync", "-c", "user.email=gitsync@local",
+                     "commit", "-m", "Initial commit"], timeout=15)
+            return dest
+        dest = os.path.join(self.path, _fs_unique(name) + ".git")
+        if os.path.isdir(dest):
+            raise RuntimeError("bare mirror already exists: %s" % dest)
+        rc, _, err = run(["git", "init", "--bare", dest], timeout=30)
+        if rc != 0:
+            raise RuntimeError("git init --bare failed: %s" % err[:200])
+        run(["git", "-C", dest, "symbolic-ref", "HEAD", "refs/heads/" + branch], timeout=10)
+        if description:
+            try:
+                with open(os.path.join(dest, "description"), "w", encoding="utf-8") as f:
+                    f.write(description + "\n")
+            except OSError:
+                pass
+        if auto_init:
+            import tempfile as _tf
+            with _tf.TemporaryDirectory() as td:
+                run(["git", "init", td], timeout=15)
+                run(["git", "-C", td, "symbolic-ref", "HEAD", "refs/heads/" + branch], timeout=10)
+                with open(os.path.join(td, "README.md"), "w", encoding="utf-8") as f:
+                    f.write("# %s\n\n%s\n" % (name, description or ""))
+                run(["git", "-C", td, "add", "README.md"], timeout=10)
+                run(["git", "-C", td, "-c", "user.name=gitsync", "-c", "user.email=gitsync@local",
+                     "commit", "-m", "Initial commit"], timeout=15)
+                run(["git", "-C", td, "push", dest, "HEAD:refs/heads/" + branch], timeout=30)
+        return dest
+
+    def update_repo_meta(self, repo, description=None, private=None,
+                         archived=None, default_branch=None):
+        p = self.repo_url(repo)
+        if description is not None:
+            desc_file = os.path.join(p, ".git", "description") if os.path.isdir(os.path.join(p, ".git")) else os.path.join(p, "description")
+            try:
+                with open(desc_file, "w", encoding="utf-8") as f:
+                    f.write(str(description) + "\n")
+            except OSError as e:
+                return False, str(e)[:100]
+        if default_branch:
+            return self.set_default_branch(repo, default_branch)
+        return True, ""
 
     def prepare_push(self, repo, push_url):
         """a bare folder has no branch protection"""
@@ -1473,8 +1979,12 @@ class LocalPlatform:
         if not self.path:
             raise RuntimeError("local platform has no path configured")
         os.makedirs(self.path, exist_ok=True)
-        # _fs_unique, not _fs_safe: "a b" and "a_b" must not land in one repo
-        dest = os.path.join(self.path, _fs_unique(repo["name"]) + ".git")
+        parts = self._repo_rel_dir(repo)
+        found = self._find_existing_repo(repo["name"], parts)
+        if found:
+            return found
+        dest = self._contained(*parts, _fs_unique(repo["name"]) + ".git") if parts else self._contained(_fs_unique(repo["name"]) + ".git")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
         if not os.path.isdir(dest):
             rc, _, err = run(["git", "init", "--bare", dest])
             if rc != 0:
@@ -1520,6 +2030,9 @@ class BitbucketPlatform:
                 user, urllib.parse.quote(self.token, safe=""), host,
                 owner, slug)
         return "https://%s/%s/%s.git" % (host, owner, slug)
+
+    def git_env(self):
+        return ssh_git_env(self.cfg)
 
     def user(self):
         rc, out = self._api("/user")
@@ -1594,6 +2107,33 @@ class BitbucketPlatform:
                               else out))
 
 
+    def create_repo(self, name, private=False, description="", default_branch="",
+                    auto_init=False):
+        slug = name.lower().replace(" ", "-").replace("_", "-")
+        rc, out = self._api("/repositories/%s/%s" % (self.owner, slug),
+                            "POST", {"scm": "git",
+                                     "is_private": bool(private),
+                                     "description": description or ""})
+        if isinstance(out, dict) and out.get("uuid"):
+            return self._git_url(self.owner, slug)
+        raise RuntimeError("Bitbucket create failed: %s" % _api_error(out))
+
+    def update_repo_meta(self, repo, description=None, private=None,
+                         archived=None, default_branch=None):
+        slug = repo["name"].lower().replace(" ", "-").replace("_", "-")
+        payload = {}
+        if description is not None:
+            payload["description"] = str(description)
+        if private is not None:
+            payload["is_private"] = bool(private)
+        if not payload:
+            return True, "nothing to update"
+        rc, out = self._api("/repositories/%s/%s" % (self.owner, slug), "PUT", payload)
+        if rc in (200, 201):
+            return True, ""
+        return False, _api_error(out)
+
+
 # ---------------------------------------------------------------- Generic
 
 class GenericPlatform:
@@ -1618,6 +2158,9 @@ class GenericPlatform:
         self.owner = cfg.get("owner") or ""
         self.token = cfg.get("token") or _env_token(name)
         self.git_user = cfg.get("user") or "git"
+
+    def git_env(self):
+        return ssh_git_env(self.cfg)
 
     def user(self):
         return None

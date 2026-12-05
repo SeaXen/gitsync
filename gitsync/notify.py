@@ -83,6 +83,10 @@ def _webhook(cfg):
     return _pick(cfg, "webhook_url", "GITSYNC_WEBHOOK_URL")
 
 
+def _slack(cfg):
+    return _pick(cfg, "slack_webhook", "GITSYNC_SLACK_WEBHOOK")
+
+
 def _smtp(cfg):
     """{host, port, user, password, from, to, tls} or None when unconfigured.
 
@@ -118,6 +122,8 @@ def channels(cfg):
     out = []
     if _settings(cfg)[0]:
         out.append("discord")
+    if _slack(cfg):
+        out.append("slack")
     token, chat = _telegram(cfg)
     if token and chat:
         out.append("telegram")
@@ -198,6 +204,19 @@ def discord_url_ok(url):
             and len(parts[3]) >= 40)
 
 
+def slack_url_ok(url):
+    """Validate an incoming Slack webhook URL."""
+    if not isinstance(url, str):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    return (u.scheme == "https"
+            and (u.hostname or "").lower() in ("hooks.slack.com", "hooks.slack-gov.com")
+            and u.path.startswith("/services/") and len(u.path) > 15)
+
+
 def _headline(title, fields):
     """one readable line — Discord previews `content`, not embed fields."""
     short = ", ".join("%s %s" % (n, v) for n, v, i in fields if i)[:280]
@@ -272,6 +291,23 @@ def ntfy_send(cfg, title, text):
     return _post_raw(url, text.encode("utf-8"), headers)
 
 
+def _send_slack(url, title, fields, color="ok", text=""):
+    if not url:
+        return False
+    palette = {"ok": "#2ea043", "info": "#3b8eea", "warn": "#d29922", "fail": "#e5534b"}
+    payload = {
+        "text": text or _headline(title, fields),
+        "attachments": [{
+            "color": palette.get(color, "#3b8eea"),
+            "title": title[:256],
+            "fields": [{"title": str(n)[:128], "value": str(v)[:1000], "short": bool(i)}
+                       for n, v, i in fields][:20],
+            "footer": "gitsync",
+        }],
+    }
+    return _post_json(url, payload)
+
+
 def webhook_send(cfg, title, fields, color="ok", text=""):
     """a generic JSON receiver (Slack-style relays, Home Assistant, n8n…)"""
     url = _webhook(cfg)
@@ -327,6 +363,9 @@ def send(cfg, title, fields, color="ok", content=None):
     url = _settings(cfg)[0]
     if url:
         results.append(_send_discord(url, title, fields, color, headline))
+    surl = _slack(cfg)
+    if surl:
+        results.append(_send_slack(surl, title, fields, color, headline))
     token, chat = _telegram(cfg)
     if token and chat:
         results.append(telegram_send(cfg, _telegram_text(title, fields)))
@@ -418,6 +457,24 @@ def notify_run(cfg, summary, routes=None):
         return False
     failed = summary.get("failed", 0)
     partial = summary.get("partial", 0)
+    n_cfg = _notify(cfg)
+    ev_filter = {str(x).strip().lower() for x in (n_cfg.get("events") or []) if str(x).strip()}
+    if ev_filter:
+        run_events = set()
+        if summary.get("ok", 0) > 0:
+            run_events.add("updated")
+        if partial > 0:
+            run_events.add("diverged")
+        if failed > 0:
+            run_events.add("error")
+        if not (run_events & ev_filter):
+            return False
+    repo_filter = {str(x).strip().lower() for x in (n_cfg.get("repos") or []) if str(x).strip()}
+    if repo_filter:
+        seen_repos = {str(r).lower() for r in (summary.get("synced_repos") or [])}
+        seen_repos |= {str(f.get("repo") or "").lower() for f in (summary.get("failures") or [])}
+        if seen_repos and not (seen_repos & repo_filter):
+            return False
     stats = _route_stats(summary)
     if routes:
         wanted = []

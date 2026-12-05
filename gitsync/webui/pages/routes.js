@@ -82,6 +82,13 @@
         schedLabel
       ];
       var html = '<span class="muted u-fs12">' + G.esc(parts.join(" · ")) + "</span>";
+      if (r.sync_lfs) html += '<span class="chip">LFS</span>';
+      if (r.sync_meta) html += '<span class="chip">Meta</span>';
+      if (r.sync_releases) html += '<span class="chip">Releases</span>';
+      if ((r.ref_include && r.ref_include.length) || (r.ref_exclude && r.ref_exclude.length) ||
+          (r.tag_include && r.tag_include.length) || (r.tag_exclude && r.tag_exclude.length)) {
+        html += '<span class="chip">Ref filter</span>';
+      }
       if (r.direction === "mesh" && r.mesh_conflict) {
         html += '<span class="chip">conflict: ' + G.esc(r.mesh_conflict) + "</span>";
       }
@@ -292,7 +299,21 @@
             return '<label class="check"><input type="checkbox" name="prune_repos" value="' +
               G.esc(t) + '"' + (on ? " checked" : "") + "> " + G.esc(t) + "</label>";
           }).join("") +
-        '</div><div class="hint">Allows Full 1:1 mode or Compare &amp; Cleanup to delete repos missing from source.</div></div>';
+        '</div><div class="hint">Allows Full 1:1 mode or Compare &amp; Cleanup to delete repos missing from source.</div></div>' +
+        '<details class="adv-box"><summary><span>Advanced Git rules (branch/tag filters, LFS, metadata, releases)</span><span class="muted u-fs12">Optional</span></summary>' +
+          '<div class="form-grid">' +
+            G.field("Include branches (blank = all)", '<input type="text" id="e-refinc" placeholder="e.g. main, release/*" value="' + G.esc((r.ref_include || []).join(",")) + '">') +
+            G.field("Exclude branches", '<input type="text" id="e-refexc" placeholder="e.g. wip/*, tmp-*" value="' + G.esc((r.ref_exclude || []).join(",")) + '">') +
+            G.field("Include tags (blank = all)", '<input type="text" id="e-taginc" placeholder="e.g. v*" value="' + G.esc((r.tag_include || []).join(",")) + '">') +
+            G.field("Exclude tags", '<input type="text" id="e-tagexc" placeholder="e.g. *-rc*" value="' + G.esc((r.tag_exclude || []).join(",")) + '">') +
+          '</div>' +
+          '<div class="u-row8">' +
+            '<label class="check"><input type="checkbox" id="e-lfs"' + (r.sync_lfs ? " checked" : "") + "> Sync Git LFS files</label>" +
+            '<label class="check"><input type="checkbox" id="e-subs"' + (r.sync_submodules ? " checked" : "") + "> Log submodule URLs</label>" +
+            '<label class="check"><input type="checkbox" id="e-meta"' + (r.sync_meta ? " checked" : "") + "> Sync repo description &amp; visibility</label>" +
+            '<label class="check"><input type="checkbox" id="e-rel"' + (r.sync_releases ? " checked" : "") + "> Mirror Releases &amp; assets</label>" +
+          '</div>' +
+        '</details>';
 
       panel.innerHTML =
         '<div class="mt u-topline u-pt12">' +
@@ -350,6 +371,14 @@
         body.include_forks = fk === "inherit" ? "inherit" : (fk === "include");
         body.skip_archived = panel.querySelector("#e-archived").checked;
         body.skip_empty = panel.querySelector("#e-empty").checked;
+        body.ref_include = splitList(panel.querySelector("#e-refinc").value);
+        body.ref_exclude = splitList(panel.querySelector("#e-refexc").value);
+        body.tag_include = splitList(panel.querySelector("#e-taginc").value);
+        body.tag_exclude = splitList(panel.querySelector("#e-tagexc").value);
+        body.sync_lfs = panel.querySelector("#e-lfs").checked;
+        body.sync_submodules = panel.querySelector("#e-subs").checked;
+        body.sync_meta = panel.querySelector("#e-meta").checked;
+        body.sync_releases = panel.querySelector("#e-rel").checked;
         body.prune_repos = Array.prototype.slice.call(panel.querySelectorAll("input[name=prune_repos]:checked")).map(function (c) { return c.value; });
         G.busy(this, function () {
           return G.api("PUT", "/api/routes/" + encodeURIComponent(r.name), body)
@@ -401,7 +430,21 @@
         G.field("Parallel workers", G.select("a-workers", "inherit", ["inherit", "1", "2", "4", "8"])) +
         '<div id="a-conflict-wrap" class="hide">' +
           G.field("Two-way conflicts", G.select("a-conflict", "inherit", ["inherit", "newest", "skip"])) +
-        "</div>";
+        "</div>" +
+        '<details class="adv-box"><summary><span>Advanced Git rules (branch/tag filters, LFS, metadata, releases)</span><span class="muted u-fs12">Optional</span></summary>' +
+          '<div class="form-grid">' +
+            G.field("Include branches", '<input type="text" id="a-refinc" placeholder="e.g. main, release/*">') +
+            G.field("Exclude branches", '<input type="text" id="a-refexc" placeholder="e.g. wip/*">') +
+            G.field("Include tags", '<input type="text" id="a-taginc" placeholder="e.g. v*">') +
+            G.field("Exclude tags", '<input type="text" id="a-tagexc" placeholder="e.g. *-rc*">') +
+          '</div>' +
+          '<div class="u-row8">' +
+            '<label class="check"><input type="checkbox" id="a-lfs"> Sync Git LFS files</label>' +
+            '<label class="check"><input type="checkbox" id="a-subs"> Log submodule URLs</label>' +
+            '<label class="check"><input type="checkbox" id="a-meta"> Sync repo description &amp; visibility</label>' +
+            '<label class="check"><input type="checkbox" id="a-rel"> Mirror Releases &amp; assets</label>' +
+          '</div>' +
+        '</details>';
       aHost.innerHTML =
         '<section class="card mb"><div class="bar"><span class="route-title">Add route</span>' +
         '<div class="actions"><button class="btn" id="a-cancel" type="button">Cancel</button>' +
@@ -437,7 +480,15 @@
         mode: mv === "full_prune" ? "full" : mv,
         auto_prune: mv === "inherit" ? "inherit" : (mv === "full_prune"),
         mesh_conflict: host.querySelector("#a-conflict").value,
-        schedule: host.querySelector("#a-sched").value
+        schedule: host.querySelector("#a-sched").value,
+        ref_include: splitList((host.querySelector("#a-refinc") || {}).value),
+        ref_exclude: splitList((host.querySelector("#a-refexc") || {}).value),
+        tag_include: splitList((host.querySelector("#a-taginc") || {}).value),
+        tag_exclude: splitList((host.querySelector("#a-tagexc") || {}).value),
+        sync_lfs: !!(host.querySelector("#a-lfs") && host.querySelector("#a-lfs").checked),
+        sync_submodules: !!(host.querySelector("#a-subs") && host.querySelector("#a-subs").checked),
+        sync_meta: !!(host.querySelector("#a-meta") && host.querySelector("#a-meta").checked),
+        sync_releases: !!(host.querySelector("#a-rel") && host.querySelector("#a-rel").checked)
       };
       return G.api("POST", "/api/routes", body).then(function () {
         G.toast("Route added: " + name, "ok");

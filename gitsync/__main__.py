@@ -490,6 +490,12 @@ def cmd_platforms(args):
             p["url_template"] = args.url_template
         if getattr(args, "user", None):
             p["user"] = args.user
+        if getattr(args, "ssh_key", None):
+            p["ssh_key"] = args.ssh_key
+        if args.type == "local" and getattr(args, "local_mode", None):
+            p["local_mode"] = args.local_mode
+        if args.type == "local" and getattr(args, "local_layout", None):
+            p["local_layout"] = args.local_layout
         err = C.add_platform(cfg, name, p)
         if err:
             print(err)
@@ -523,7 +529,10 @@ def cmd_platforms(args):
         for field, val in (("token", args.token), ("url", args.url),
                            ("owner", args.owner), ("path", args.path),
                            ("protocol", getattr(args, "protocol", None)),
-                           ("ssh_port", getattr(args, "ssh_port", None))):
+                           ("ssh_port", getattr(args, "ssh_port", None)),
+                           ("ssh_key", getattr(args, "ssh_key", None)),
+                           ("local_mode", getattr(args, "local_mode", None)),
+                           ("local_layout", getattr(args, "local_layout", None))):
             if val is not None:
                 p[field] = os.path.expanduser(val) if field == "path" else val
                 changed.append(field)
@@ -1186,6 +1195,117 @@ def cmd_mirror(args):
     else:
         print("\n%d ok, %d failed" % (ok, failed))
     return 0 if (failed == 0 and partial == 0) else 1
+
+
+def cmd_git(args):
+    """Repo-level git operations: refs, branch, tag, bundle, create, fsck, pause, resume, category, repair."""
+    from . import gitinspect as GI
+    cfg = C.load_config()
+    act = args.action
+    repo = args.repo
+    if act in ("pause", "resume", "category"):
+        if act == "pause":
+            C.set_repo_meta(cfg, repo, paused=True)
+            C.save_config(cfg)
+            print("paused scheduled sync for %s" % repo)
+            return 0
+        if act == "resume":
+            C.set_repo_meta(cfg, repo, paused=False)
+            C.save_config(cfg)
+            print("resumed scheduled sync for %s" % repo)
+            return 0
+        cat = (args.category if args.category is not None else (args.message or "")).strip()
+        C.set_repo_meta(cfg, repo, category=cat)
+        C.save_config(cfg)
+        print("category for %s: %s" % (repo, cat or "(cleared)"))
+        return 0
+    pname = args.platform
+    if not pname:
+        routes = C.routes(cfg)
+        pname = routes[0]["source"] if routes else None
+    if not pname or not C.platform(cfg, pname):
+        print("no valid platform specified (use --platform NAME)")
+        return 2
+    pcfg = C.platform(cfg, pname)
+    plat = P.make(pname, pcfg)
+    if act == "repair":
+        repo_path = plat.repo_url({"name": repo, "id": repo})
+        if not os.path.isdir(os.path.join(repo_path, ".git")):
+            print("no working checkout found at %s" % repo_path)
+            return 2
+        res = GI.working_repair(repo_path, backup=not args.no_backup)
+        print(res["output"])
+        return 0
+    if act == "create":
+        url = plat.create_repo(repo, private=not args.public,
+                               description=args.description or "",
+                               default_branch=args.default_branch or "main",
+                               auto_init=not args.empty)
+        print("created %s on %s: %s" % (repo, pname, SYNC._redact(url or "")))
+        return 0
+    robj = {"name": repo, "id": repo}
+    hub = SYNC.mirror_path(robj, plat.ptype)
+    if not os.path.isdir(hub) and plat.ptype == "local":
+        hub = plat.repo_url(robj)
+    if act == "refs":
+        info = GI.list_refs(hub)
+        print("default: %s" % (info["default_branch"] or "-"))
+        for b in info["branches"]:
+            print("  branch %-22s %s %s" % (b["name"], b["short"], b["subject"][:50]))
+        for t in info["tags"]:
+            print("  tag    %-22s %s %s" % (t["name"], t["short"], t["subject"][:50]))
+        return 0
+    if act == "fsck":
+        res = GI.fsck(hub)
+        print(res["output"])
+        return 0 if res["ok"] else 1
+    if act == "bundle-export":
+        data = GI.bundle_bytes(hub)
+        out_path = args.file or (repo + ".bundle")
+        with open(out_path, "wb") as f:
+            f.write(data)
+        print("wrote %s (%d bytes)" % (out_path, len(data)))
+        return 0
+    if act == "bundle-import":
+        if not args.file:
+            print("bundle-import requires --file PATH")
+            return 2
+        with open(args.file, "rb") as f:
+            res = GI.bundle_import(hub, f.read())
+        print("imported %d ref(s) into %s" % (res["refs"], hub))
+        return 0
+    if act == "branch":
+        if not args.ref:
+            print("branch requires --ref NAME")
+            return 2
+        if args.delete:
+            GI.delete_branch(hub, args.ref)
+            if args.push:
+                GI.push_ref(plat, robj, hub, ":refs/heads/" + args.ref)
+            print("deleted branch %s" % args.ref)
+        else:
+            GI.create_branch(hub, args.ref, start_point=args.target or "HEAD")
+            if args.push:
+                GI.push_ref(plat, robj, hub, "refs/heads/%s:refs/heads/%s" % (args.ref, args.ref))
+            print("created branch %s" % args.ref)
+        return 0
+    if act == "tag":
+        if not args.ref:
+            print("tag requires --ref NAME")
+            return 2
+        if args.delete:
+            GI.delete_tag(hub, args.ref)
+            if args.push:
+                GI.push_ref(plat, robj, hub, ":refs/tags/" + args.ref)
+            print("deleted tag %s" % args.ref)
+        else:
+            GI.create_tag(hub, args.ref, target=args.target or "HEAD",
+                          message=args.message or "")
+            if args.push:
+                GI.push_ref(plat, robj, hub, "refs/tags/%s:refs/tags/%s" % (args.ref, args.ref))
+            print("created tag %s" % args.ref)
+        return 0
+    return 2
 
 
 def sh(cmd, timeout=30, stdin_text=None, cwd=None):
@@ -2382,6 +2502,16 @@ def cmd_notify(args):
         C.save_config(cfg)
         print("discord webhook saved")
         return 0
+    if getattr(args, "set_slack", None):
+        surl = args.set_slack.strip()
+        if not NT.slack_url_ok(surl):
+            print("that is not a valid Slack webhook URL (https://hooks.slack.com/services/...)")
+            return 2
+        cfg.setdefault("settings", {}).setdefault("notify", {})
+        cfg["settings"]["notify"]["slack_webhook"] = surl
+        C.save_config(cfg)
+        print("slack webhook saved")
+        return 0
     if getattr(args, "set_telegram", None):
         tok = args.set_telegram.strip()
         chat = (getattr(args, "chat_id", None) or "").strip()
@@ -2757,6 +2887,14 @@ def main(argv=None):
                     help="clone protocol (ssh needs an ssh key on the host)")
     sp.add_argument("--ssh-port", type=int, dest="ssh_port",
                     help="ssh port when protocol=ssh")
+    sp.add_argument("--ssh-key", dest="ssh_key",
+                    help="path to SSH private key for git over SSH")
+    sp.add_argument("--local-mode", dest="local_mode",
+                    choices=["bare", "working"],
+                    help="local platform mode: bare mirrors or working checkouts")
+    sp.add_argument("--local-layout", dest="local_layout",
+                    choices=["flat", "category", "owner"],
+                    help="local folder organization: flat, category/repo, or owner/repo")
     sp.add_argument("--url-template", dest="url_template",
                     help="generic: URL template with {owner}/{name}")
     sp.add_argument("--user", help="git username for token URLs")
@@ -2928,12 +3066,37 @@ def main(argv=None):
                     help="rewrite SHA256SUMS after a release-worthy change")
     sp.set_defaults(func=cmd_ci)
 
+    sp = sub.add_parser("git",
+                        help="repo git actions: refs, branch, tag, bundle, create, fsck, pause, resume, category, repair")
+    sp.add_argument("action",
+                    choices=["refs", "branch", "tag", "bundle-export",
+                             "bundle-import", "create", "fsck",
+                             "pause", "resume", "category", "repair"])
+    sp.add_argument("repo", help="repository name")
+    sp.add_argument("--platform", help="platform name (default: route source)")
+    sp.add_argument("--ref", help="branch or tag name")
+    sp.add_argument("--from", dest="target", default="HEAD", help="base commit/ref")
+    sp.add_argument("--message", "-m", help="tag annotation message")
+    sp.add_argument("--file", help="bundle file path")
+    sp.add_argument("--delete", action="store_true", help="delete branch/tag")
+    sp.add_argument("--push", action="store_true", help="also push ref change to platform")
+    sp.add_argument("--public", action="store_true", help="create public repository")
+    sp.add_argument("--empty", action="store_true", help="create without initial README")
+    sp.add_argument("--description", help="repository description")
+    sp.add_argument("--default-branch", dest="default_branch", help="default branch name")
+    sp.add_argument("--category", help="category name for `gitsync git category` (blank clears)")
+    sp.add_argument("--no-backup", dest="no_backup", action="store_true",
+                    help="repair: do not keep .bak folder")
+    sp.set_defaults(func=cmd_git)
+
     sp = sub.add_parser("notify",
-                        help="Discord / Telegram / ntfy / webhook / email "
+                        help="Discord / Slack / Telegram / ntfy / webhook / email "
                              "notification settings")
     sp.add_argument("--test", action="store_true", help="send a test message")
     sp.add_argument("--set-url", dest="set_url",
                     help="save a Discord webhook URL")
+    sp.add_argument("--set-slack", dest="set_slack",
+                    help="save a Slack incoming webhook URL")
     sp.add_argument("--set-telegram", dest="set_telegram",
                     help="save a Telegram bot token (needs --chat-id)")
     sp.add_argument("--chat-id", dest="chat_id",

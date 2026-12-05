@@ -80,6 +80,7 @@ DEFAULT_CONFIG = {
         # here is standard library: urllib for HTTP, smtplib for mail.
         "notify": {
             "discord_webhook": "",
+            "slack_webhook": "",
             "telegram_token": "",
             "telegram_chat_id": "",
             "ntfy_url": "",       # https://ntfy.sh/<private-topic>
@@ -90,8 +91,11 @@ DEFAULT_CONFIG = {
             "smtp_from": "", "smtp_to": "",
             "smtp_tls": True,
             "on": "failure",      # failure | success | always | never
+            "events": [],         # optional subset: updated, diverged, error, repaired
+            "repos": [],          # optional subset of repo names
         },
     },
+    "repo_meta": {},
 }
 
 SCHEDULES = {
@@ -330,6 +334,40 @@ def platform(cfg, name):
 def enabled_platforms(cfg):
     return {n: p for n, p in cfg.get("platforms", {}).items()
             if p.get("enabled")}
+
+
+def repo_meta(cfg, name):
+    """Per-repo category and pause metadata stored under config['repo_meta']."""
+    all_meta = (cfg or {}).get("repo_meta") or {}
+    entry = all_meta.get(name)
+    if not isinstance(entry, dict):
+        return {"category": "", "paused": False}
+    return {
+        "category": str(entry.get("category") or "").strip()[:64],
+        "paused": bool(entry.get("paused", False)),
+    }
+
+
+def set_repo_meta(cfg, name, category=None, paused=None):
+    """Update or prune per-repo category / paused metadata cleanly."""
+    meta = cfg.setdefault("repo_meta", {})
+    cur = dict(meta.get(name) or {})
+    if category is not None:
+        cat = str(category).strip()[:64]
+        if cat:
+            cur["category"] = cat
+        else:
+            cur.pop("category", None)
+    if paused is not None:
+        if paused:
+            cur["paused"] = True
+        else:
+            cur.pop("paused", None)
+    if cur:
+        meta[name] = cur
+    else:
+        meta.pop(name, None)
+    return repo_meta(cfg, name)
 
 
 # ---------------------------------------------------------------- platforms

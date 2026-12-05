@@ -6877,5 +6877,374 @@ class TestWebUIAndTUIEnhancements(unittest.TestCase):
                 C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
 
 
+@unittest.skipUnless(_have_git(), "git CLI required")
+class GitControlAndWebApiTests(unittest.TestCase):
+    """Tests for gitinspect, sync ref filters, working-dir safety, SSH env, and new Web APIs."""
+
+    @staticmethod
+    def _init_sample_bare(root, name="demo"):
+        """Create a bare repo with two branches, two commits, a nested file, and a tag."""
+        work = os.path.join(root, "_w_" + name)
+        bare = os.path.join(root, name + ".git")
+        subprocess.check_call(["git", "init", "--bare", "-q", bare])
+        subprocess.check_call(["git", "init", "-q", "-b", "main", work])
+        os.makedirs(os.path.join(work, "src"), exist_ok=True)
+        with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as f:
+            f.write("# Demo\nHello world\n")
+        with open(os.path.join(work, "src", "app.py"), "w", encoding="utf-8") as f:
+            f.write("print('v1')\n")
+        env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        subprocess.check_call(["git", "-C", work, "add", "-A"], env=env)
+        subprocess.check_call(["git", "-C", work, "commit", "-q", "-m", "Initial commit"], env=env)
+        subprocess.check_call(["git", "-C", work, "tag", "-a", "v1.0.0", "-m", "Release 1"], env=env)
+        subprocess.check_call(["git", "-C", work, "checkout", "-q", "-b", "dev"], env=env)
+        with open(os.path.join(work, "src", "app.py"), "w", encoding="utf-8") as f:
+            f.write("print('v2')\n")
+        subprocess.check_call(["git", "-C", work, "add", "-A"], env=env)
+        subprocess.check_call(["git", "-C", work, "commit", "-q", "-m", "Dev update"], env=env)
+        subprocess.check_call(["git", "-C", work, "push", "-q", bare, "--all"], env=env)
+        subprocess.check_call(["git", "-C", work, "push", "-q", bare, "--tags"], env=env)
+        subprocess.check_call(["git", "-C", bare, "symbolic-ref", "HEAD", "refs/heads/main"])
+        shutil.rmtree(work)
+        return bare
+
+    def test_validate_ref_and_rel_path_reject_traversal(self):
+        from gitsync import gitinspect as GI
+        self.assertEqual(GI.validate_ref("main"), "main")
+        self.assertEqual(GI.validate_ref("feature/ui-v2"), "feature/ui-v2")
+        self.assertEqual(GI.validate_ref("deadbeef"), "deadbeef")
+        for bad_ref in ("", "-bad", "--exec=x", "main..dev", "a/b\x00c", "bad ref"):
+            with self.assertRaises(ValueError):
+                GI.validate_ref(bad_ref, allow_head=False)
+        self.assertEqual(GI.validate_rel_path("/src/app.py/"), "src/app.py")
+        for bad_path in ("../etc/passwd", "a/../../b", "-flag", "x\x00y"):
+            with self.assertRaises(ValueError):
+                GI.validate_rel_path(bad_path)
+
+    def test_gitinspect_read_write_bundle_archive_and_fsck(self):
+        import io
+        import tarfile
+        import zipfile
+        from gitsync import gitinspect as GI
+        with tempfile.TemporaryDirectory() as td:
+            hub = self._init_sample_bare(td, "demo")
+            refs = GI.list_refs(hub)
+            self.assertEqual(refs["default_branch"], "main")
+            self.assertEqual({b["name"] for b in refs["branches"]}, {"main", "dev"})
+            self.assertEqual([t["name"] for t in refs["tags"]], ["v1.0.0"])
+
+            tree_root = GI.list_tree(hub, "main", "")
+            self.assertEqual([e["name"] for e in tree_root], ["src", "README.md"])
+            blob = GI.read_blob(hub, "dev", "src/app.py")
+            self.assertIn("print('v2')", blob["content"])
+            self.assertFalse(blob["binary"])
+
+            commits = GI.list_commits(hub, "dev", limit=10)
+            self.assertEqual(len(commits), 2)
+            self.assertEqual(commits[0]["subject"], "Dev update")
+
+            detail = GI.commit_detail(hub, commits[0]["sha"])
+            self.assertIn("print('v2')", detail["diff"])
+
+            cmp_res = GI.compare_refs(hub, "main", "dev")
+            self.assertEqual(cmp_res["ahead"], 1)
+            self.assertEqual(cmp_res["behind"], 0)
+            self.assertIn("+print('v2')", cmp_res["diff"])
+
+            zbytes = GI.archive_bytes(hub, "demo", "main", "zip")
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                self.assertIn("demo/README.md", zf.namelist())
+            tbytes = GI.archive_bytes(hub, "demo", "main", "tar.gz")
+            with tarfile.open(fileobj=io.BytesIO(tbytes), mode="r:gz") as tf:
+                self.assertIn("demo/README.md", tf.getnames())
+
+            GI.create_branch(hub, "topic/test", "main")
+            self.assertIn("topic/test", {b["name"] for b in GI.list_refs(hub)["branches"]})
+            GI.delete_branch(hub, "topic/test")
+            with self.assertRaises(ValueError):
+                GI.delete_branch(hub, "main")
+
+            GI.create_tag(hub, "v1.1.0", "dev", "Hotfix release")
+            self.assertIn("v1.1.0", {t["name"] for t in GI.list_refs(hub)["tags"]})
+            GI.delete_tag(hub, "v1.1.0")
+
+            b_data = GI.bundle_bytes(hub)
+            hub2 = os.path.join(td, "restored.git")
+            imp = GI.bundle_import(hub2, b_data)
+            self.assertTrue(imp["ok"])
+            self.assertGreaterEqual(imp["refs"], 3)
+            self.assertEqual({b["name"] for b in GI.list_refs(hub2)["branches"]}, {"main", "dev"})
+            self.assertTrue(GI.fsck(hub2)["ok"])
+
+    def test_working_checkout_status_pull_commit_push_and_sync_guard(self):
+        from gitsync import gitinspect as GI
+        with tempfile.TemporaryDirectory() as td:
+            src_root = os.path.join(td, "src")
+            dst_root = os.path.join(td, "dst")
+            os.makedirs(src_root)
+            os.makedirs(dst_root)
+            bare_src = self._init_sample_bare(src_root, "app")
+            work_dst = os.path.join(dst_root, "app")
+            subprocess.check_call(["git", "clone", "-q", bare_src, work_dst])
+            env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+            subprocess.check_call(["git", "-C", work_dst, "config", "user.name", "Test"])
+            subprocess.check_call(["git", "-C", work_dst, "config", "user.email", "test@example.com"])
+
+            st0 = GI.working_status(work_dst)
+            self.assertFalse(st0["dirty"])
+            with open(os.path.join(work_dst, "NOTE.txt"), "w", encoding="utf-8") as f:
+                f.write("draft note\n")
+            st1 = GI.working_status(work_dst)
+            self.assertTrue(st1["dirty"])
+            self.assertEqual(st1["changed_count"], 1)
+            with self.assertRaises(RuntimeError):
+                GI.working_pull(work_dst)
+
+            # _push_target must skip pushing into a non-bare checked-out folder
+            dst_plat = P.make("dst", {"type": "local", "path": dst_root, "local_mode": "working"})
+            self.assertEqual(dst_plat.repo_url({"name": "app"}), work_dst)
+            note = SY._push_target("dst", dst_plat, {"name": "app"}, bare_src, "full")
+            self.assertIsNotNone(note)
+            self.assertIn("working checkout", note)
+
+            res_cp = GI.working_commit_push(work_dst, "Add note", push=True)
+            self.assertTrue(res_cp["ok"])
+            self.assertFalse(GI.working_status(work_dst)["dirty"])
+            _ = env
+
+    def test_sync_filter_refspecs_and_ssh_git_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare = self._init_sample_bare(td, "filt")
+            hub = os.path.join(td, "hub.git")
+            subprocess.check_call(["git", "clone", "--mirror", "-q", bare, hub])
+
+            safe_specs = SY.filter_refspecs(hub, ref_include="main", mode="safe")
+            self.assertEqual(safe_specs, ["refs/heads/main:refs/heads/main", "refs/tags/v1.0.0:refs/tags/v1.0.0"])
+
+            full_specs = SY.filter_refspecs(hub, ref_include="dev", tag_include="v1.*", mode="full")
+            self.assertEqual(full_specs, ["+refs/heads/dev:refs/heads/dev", "+refs/tags/v1.0.0:refs/tags/v1.0.0"])
+
+            excl_specs = SY.filter_refspecs(hub, ref_exclude="dev", tag_exclude="*", mode="safe")
+            self.assertEqual(excl_specs, ["refs/heads/main:refs/heads/main"])
+
+            p = P.make("gh", {
+                "type": "github", "url": "https://github.com", "owner": "o",
+                "ssh_key": "~/.ssh/id_test_key"
+            })
+            g_env = p.git_env()
+            self.assertIn("GIT_SSH_COMMAND", g_env)
+            self.assertIn("id_test_key", g_env["GIT_SSH_COMMAND"])
+
+    def test_local_platform_create_repo_and_web_git_endpoints(self):
+        import http.client
+        with tempfile.TemporaryDirectory() as td:
+            cfgdir = os.path.join(td, "cfg")
+            datadir = os.path.join(td, "data")
+            srcdir = os.path.join(td, "src")
+            os.makedirs(cfgdir); os.makedirs(datadir); os.makedirs(srcdir)
+            self._init_sample_bare(srcdir, "demo")
+
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            C.CONFIG_DIR = cfgdir
+            C.CONFIG_FILE = os.path.join(cfgdir, "config.json")
+            C.DATA_DIR = datadir
+            C.MIRROR_DIR = os.path.join(datadir, "mirrors")
+            C.save_config({
+                "platforms": {
+                    "src": {"type": "local", "enabled": True, "path": srcdir},
+                },
+                "routes": [],
+                "settings": {"schedule": "6h", "mode": "safe"},
+            })
+
+            # Seed hub mirror for 'demo'
+            os.makedirs(C.MIRROR_DIR, exist_ok=True)
+            shutil.copytree(os.path.join(srcdir, "demo.git"),
+                            os.path.join(C.MIRROR_DIR, "demo.git"))
+
+            token = "test-web-git-token-999"
+            srv = W._Server(("127.0.0.1", 0), W.make_handler(), token, "127.0.0.1", set())
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            def call(method, path, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
+                hdrs = {"Authorization": "Bearer " + token, "X-Gitsync-Request": "1"}
+                raw = None
+                if body is not None:
+                    raw = json.dumps(body).encode()
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=raw, headers=hdrs)
+                resp = conn.getresponse()
+                data = resp.read()
+                conn.close()
+                return resp.status, data
+
+            try:
+                self.assertEqual(W._tool_argv("prune_orphans", {}), (["disk", "--orphans", "--prune-orphans"], True))
+
+                st, raw = call("GET", "/api/repos/inspect?platform=src&repo=demo")
+                self.assertEqual(st, 200)
+                insp = json.loads(raw)
+                self.assertTrue(insp["mirrored"])
+                self.assertEqual(insp["default_branch"], "main")
+
+                st, raw = call("GET", "/api/repos/tree?platform=src&repo=demo&ref=main")
+                self.assertEqual(st, 200)
+                self.assertEqual([e["name"] for e in json.loads(raw)["entries"]], ["src", "README.md"])
+
+                st, _ = call("GET", "/api/repos/blob?platform=src&repo=demo&ref=main&path=../etc/passwd")
+                self.assertEqual(st, 400)
+
+                st, raw = call("POST", "/api/repos/branch", {
+                    "platform": "src", "repo": "demo", "action": "create",
+                    "branch": "release-prep", "from": "main", "push": True,
+                })
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw)["ok"])
+
+                st, raw = call("POST", "/api/repos/tag", {
+                    "platform": "src", "repo": "demo", "action": "create",
+                    "tag": "v2.0.0", "target": "main", "message": "v2", "push": True,
+                })
+                self.assertEqual(st, 200)
+
+                st, raw = call("POST", "/api/repos/create", {
+                    "name": "brand-new", "platforms": ["src"],
+                    "private": True, "auto_init": True, "default_branch": "main",
+                })
+                self.assertEqual(st, 201)
+                self.assertEqual(json.loads(raw)["created"][0]["platform"], "src")
+                self.assertTrue(os.path.isdir(os.path.join(srcdir, "brand-new.git")))
+
+                st, raw = call("GET", "/api/repos/archive?platform=src&repo=demo&ref=main&format=zip")
+                self.assertEqual(st, 200)
+                self.assertTrue(raw.startswith(b"PK"))
+
+                st, _ = call("GET", "/api/verify/report")
+                self.assertEqual(st, 200)
+
+                st, raw = call("POST", "/api/repos/repo-meta", {
+                    "repo": "demo", "category": "Work", "paused": True,
+                })
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["meta"], {"category": "Work", "paused": True})
+
+                st, raw = call("GET", "/api/repos?platform=src")
+                self.assertEqual(st, 200)
+                rdata = json.loads(raw)
+                self.assertIn("Work", rdata["categories"])
+                demo_item = next(r for r in rdata["repos"] if r["name"] == "demo")
+                self.assertEqual(demo_item["category"], "Work")
+                self.assertTrue(demo_item["paused"])
+
+                st, raw = call("PUT", "/api/settings", {
+                    "slack_webhook": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX",
+                    "notify_events": ["updated", "error"],
+                    "notify_repos": "demo,other",
+                })
+                self.assertEqual(st, 200)
+                st, raw = call("GET", "/api/settings")
+                self.assertEqual(st, 200)
+                notif = json.loads(raw)["settings"]["notify"]
+                self.assertTrue(notif["slack_set"])
+                self.assertEqual(notif["events"], ["updated", "error"])
+                self.assertEqual(notif["repos"], ["demo", "other"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
+    def test_repoherder_slack_filters_categories_pause_repair_and_guardrails(self):
+        from gitsync import gitinspect as GI
+        # 1) Slack validation & notification event/repo filtering
+        self.assertTrue(NT.slack_url_ok("https://hooks.slack.com/services/T0000/B0000/abcdefghijklmno"))
+        self.assertFalse(NT.slack_url_ok("https://example.com/hook"))
+        cfg = {
+            "settings": {
+                "notify": {
+                    "slack_webhook": "https://hooks.slack.com/services/T0000/B0000/abcdefghijklmno",
+                    "on": "always",
+                    "events": ["error"],
+                    "repos": ["important"],
+                }
+            }
+        }
+        self.assertIn("slack", NT.channels(cfg))
+        clean_cfg, stripped = C.strip_secrets(cfg)
+        self.assertEqual(clean_cfg["settings"]["notify"]["slack_webhook"], "")
+        self.assertIn("settings.notify.slack_webhook", stripped)
+
+        with patch.object(NT, "send", return_value=True) as mock_send:
+            # Event mismatch: only ok commits while listening for error -> skipped
+            self.assertFalse(NT.notify_run(cfg, {"ok": 1, "failed": 0, "partial": 0, "synced_repos": ["important"]}))
+            # Repo mismatch -> skipped
+            self.assertFalse(NT.notify_run(cfg, {"ok": 0, "failed": 1, "partial": 0, "failures": [{"route": "r", "repo": "other", "error": "x"}]}))
+            # Match both event=error & repo=important -> sends
+            self.assertTrue(NT.notify_run(cfg, {"ok": 0, "failed": 1, "partial": 0, "failures": [{"route": "r", "repo": "important", "error": "x"}]}))
+            mock_send.assert_called_once()
+
+        # 2) SSRF / private IP guard & remote branch probing
+        with self.assertRaises(ValueError):
+            GI.check_public_url("http://127.0.0.1/a/b", allow_private=False)
+        self.assertTrue(GI.check_public_url("http://127.0.0.1/a/b", allow_private=True))
+
+        with tempfile.TemporaryDirectory() as td:
+            src_root = os.path.join(td, "src")
+            dst_root = os.path.join(td, "dst")
+            os.makedirs(src_root); os.makedirs(dst_root)
+            bare_src = self._init_sample_bare(src_root, "app")
+            probes = GI.list_remote_branches("file://" + bare_src, allow_private=True)
+            self.assertEqual(probes["default_branch"], "main")
+            self.assertEqual({b["name"] for b in probes["branches"]}, {"main", "dev"})
+
+            # 3) Category folder layout & symlink escape refusal
+            cat_plat = P.make("cat", {"type": "local", "path": dst_root, "local_layout": "category"})
+            dest = cat_plat.ensure_repo({"name": "app", "category": "Games"})
+            self.assertTrue(dest.endswith(os.path.join("Games", "app.git")))
+            listed = cat_plat.list_repos()
+            self.assertEqual(listed[0]["category"], "Games")
+            with self.assertRaises(ValueError):
+                cat_plat._contained("..", "escape.git")
+
+            # 4) Safe working_repair (.bak backup + automatic rollback on bad origin)
+            wk = os.path.join(td, "work_app")
+            subprocess.check_call(["git", "clone", "-q", bare_src, wk])
+            res_rep = GI.working_repair(wk, remote_url="file://" + bare_src, backup=True)
+            self.assertTrue(res_rep["ok"])
+            self.assertTrue(res_rep["backup"].startswith("work_app.bak."))
+            self.assertTrue(os.path.isdir(os.path.join(td, res_rep["backup"])))
+
+            with self.assertRaises(RuntimeError):
+                GI.working_repair(wk, remote_url=os.path.join(td, "missing_origin.git"), backup=True)
+            self.assertTrue(os.path.isdir(os.path.join(wk, ".git")))
+
+            # 5) Per-repo pause skipped automatically during run_sync
+            hub = os.path.join(td, "mirrors")
+            os.makedirs(hub)
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            try:
+                C.CONFIG_DIR = td; C.CONFIG_FILE = os.path.join(td, "config.json")
+                C.DATA_DIR = td; C.MIRROR_DIR = hub
+                pause_dst = os.path.join(td, "pdst")
+                os.makedirs(pause_dst)
+                cfg2 = {
+                    "platforms": {
+                        "src": {"type": "local", "enabled": True, "path": src_root},
+                        "pdst": {"type": "local", "enabled": True, "path": pause_dst},
+                    },
+                    "routes": [{"name": "r", "source": "src", "targets": ["pdst"], "mode": "safe"}],
+                    "settings": {"workers": 1, "mode": "safe"},
+                    "repo_meta": {"app": {"paused": True, "category": "Tools"}},
+                }
+                C.save_config(cfg2)
+                tot = SY.run_sync(cfg2, dry_run=False)
+                self.assertEqual(tot["repos"], 0)
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
+
 if __name__ == '__main__':
     unittest.main()

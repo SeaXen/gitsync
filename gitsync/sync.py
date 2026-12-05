@@ -286,7 +286,67 @@ def mirror_is_valid(path):
     return rc == 0 and out.strip() == "true"
 
 
-def sync_repo(repo, source, targets, mode, claimants=None, relax=False):
+def _norm_glob_list(val):
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [p.strip() for p in _re.split(r"[\s,]+", val) if p.strip()]
+    return [str(x).strip() for x in val if str(x).strip()]
+
+
+def filter_refspecs(hub, ref_include=None, ref_exclude=None,
+                    tag_include=None, tag_exclude=None, mode="safe"):
+    """Build filtered refspecs when branch/tag filters are configured, else None."""
+    b_inc = _norm_glob_list(ref_include)
+    b_exc = _norm_glob_list(ref_exclude)
+    t_inc = _norm_glob_list(tag_include)
+    t_exc = _norm_glob_list(tag_exclude)
+    if not (b_inc or b_exc or t_inc or t_exc):
+        return None
+    rc, out, _ = P.run(["git", "for-each-ref", "--format=%(refname)",
+                        "refs/heads/", "refs/tags/"], cwd=hub, timeout=30)
+    if rc != 0:
+        return None
+    specs = []
+    prefix = "+" if mode == "full" else ""
+    for line in out.splitlines():
+        ref = line.strip()
+        if ref.startswith("refs/heads/"):
+            short = ref[len("refs/heads/"):]
+            if b_inc and not any(fnmatch.fnmatch(short, g) for g in b_inc):
+                continue
+            if b_exc and any(fnmatch.fnmatch(short, g) for g in b_exc):
+                continue
+            specs.append("%s%s:%s" % (prefix, ref, ref))
+        elif ref.startswith("refs/tags/"):
+            short = ref[len("refs/tags/"):]
+            if t_inc and not any(fnmatch.fnmatch(short, g) for g in t_inc):
+                continue
+            if t_exc and any(fnmatch.fnmatch(short, g) for g in t_exc):
+                continue
+            specs.append("%s%s:%s" % (prefix, ref, ref))
+    return specs
+
+
+def _sync_lfs_target(hub, clean_push_url, tenv):
+    """Push Git LFS objects to target when git-lfs is installed and repo uses LFS."""
+    lfs, _subs = _mirror_extras(hub)
+    if not lfs:
+        return None
+    rc_v, _, _ = P.run(["git", "lfs", "version"], timeout=15)
+    if rc_v != 0:
+        return None
+    P.run(["git", "lfs", "fetch", "--all"], cwd=hub, timeout=P.GIT_TIMEOUT)
+    rc, _, err = P.run(["git", "lfs", "push", "--all", clean_push_url],
+                       cwd=hub, timeout=P.GIT_TIMEOUT, env=tenv)
+    if rc != 0:
+        return "LFS push: %s" % _short_error(err)
+    return None
+
+
+def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
+              ref_filters=None, sync_lfs=False, sync_meta=False,
+              sync_releases=False, sync_submodules=False):
     """one repo: source -> hub -> targets. Returns (status, detail, errors)."""
     name = repo["name"]
     src_url = repo["clone_url"]
@@ -307,12 +367,14 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False):
     if os.path.isdir(hub):
         P.run(["git", "remote", "set-url", "origin", clean_src_url], cwd=hub)
         _secure_hub_config(hub)
-        rc, _, err = P.run(["git", "remote", "update", "--prune"], cwd=hub,
+        rc, _, err = P.run(["git", "-c", "core.hooksPath=/dev/null",
+                            "remote", "update", "--prune"], cwd=hub,
                             timeout=P.GIT_TIMEOUT, env=genv)
         if rc != 0:
             return "mirror-update-failed", _redact(err.strip())[:200], []
     else:
-        rc, _, err = P.run(["git", "clone", "--mirror", clean_src_url, hub],
+        rc, _, err = P.run(["git", "clone", "--mirror", "-c", "core.hooksPath=/dev/null",
+                            clean_src_url, hub],
                             timeout=P.GIT_TIMEOUT, env=genv)
         if rc != 0:
             _rmtree(hub)
@@ -325,15 +387,60 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False):
     # red runs. A target clone missing its LFS blobs is still worth saying.
     _sync_hub_head(hub, clean_src_url, genv, preferred=repo.get("default_branch"))
     _note_extras(hub, name)
+    if sync_submodules:
+        _note_submodule_urls(hub, name)
+
+    refspecs = None
+    if ref_filters:
+        refspecs = filter_refspecs(
+            hub,
+            ref_include=ref_filters.get("ref_include"),
+            ref_exclude=ref_filters.get("ref_exclude"),
+            tag_include=ref_filters.get("tag_include"),
+            tag_exclude=ref_filters.get("tag_exclude"),
+            mode=mode,
+        )
+
+    src_releases = None
+    if sync_releases and hasattr(source, "list_releases"):
+        try:
+            src_releases = source.list_releases(repo)
+        except Exception as e:
+            log("  %-24s release list skipped: %s" % (name, str(e)[:100]))
 
     # 2. push to each target
     pushed = []
     for tname, tplat in targets.items():
-        err = _push_target(tname, tplat, repo, hub, mode, relax=relax)
+        err = _push_target(tname, tplat, repo, hub, mode,
+                           refspecs=refspecs, relax=relax,
+                           sync_lfs=sync_lfs)
         if err:
             errors.append(err)
         else:
             pushed.append(tname)
+            if sync_meta and hasattr(tplat, "update_repo_meta"):
+                try:
+                    ok_m, msg_m = tplat.update_repo_meta(
+                        repo,
+                        description=repo.get("description"),
+                        private=repo.get("private"),
+                        archived=repo.get("archived"),
+                        default_branch=repo.get("default_branch") or None,
+                    )
+                    if not ok_m and msg_m:
+                        log("    %s meta sync note: %s" % (tname, msg_m[:100]))
+                except Exception as e:
+                    log("    %s meta sync skipped: %s" % (tname, str(e)[:100]))
+            if src_releases and hasattr(tplat, "ensure_release"):
+                src_tok = getattr(source, "token", None)
+                src_style = "private-token" if source.ptype == "gitlab" else "token"
+                for rel in src_releases:
+                    try:
+                        tplat.ensure_release(repo, rel, src_token=src_tok,
+                                             src_auth_style=src_style)
+                    except Exception as e:
+                        log("    %s release %s skipped: %s"
+                            % (tname, rel.get("tag_name", "?"), str(e)[:80]))
 
     if errors and not pushed:
         return "push-failed", "; ".join(errors), errors
@@ -363,6 +470,8 @@ def push_args(mode, ptype, url, refspecs=None):
     if refspecs is not None:
         if not refspecs:
             return []                       # nothing is safe to push
+        if mode == "safe" and not any(r.startswith("+") for r in refspecs):
+            return ["git", "push", url] + refspecs
         return ["git", "push", "--force", url] + refspecs
     if ptype == "local" and mode == "full":
         return ["git", "push", "--mirror", url]
@@ -471,7 +580,7 @@ def _recover_default_branch(tname, tplat, repo, hub, clean_push_url, push_url,
 
 
 def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
-                 relax=False):
+                 relax=False, sync_lfs=False):
     """push the hub to one target. Returns None on success, else an error.
 
     refspecs pins exactly which refs travel (used by a mesh that is skipping
@@ -480,6 +589,9 @@ def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
     """
     try:
         push_url = tplat.ensure_repo(repo)
+        if tplat.ptype == "local" and os.path.isdir(os.path.join(push_url, ".git")):
+            return ("%s: target is a working checkout — open Repositories → "
+                    "Tools & Local to pull safely" % tname)
         # An empty repo has no refs, and `git push` with none to push says
         # "No refs in common and none specified; doing nothing" and exits
         # non-zero — which turned every empty source repo into a red run
@@ -539,6 +651,10 @@ def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
                 if rc3 == 0 and exists.strip():
                     P.run(["git", "-C", clean_push_url, "symbolic-ref",
                            "HEAD", head_ref.strip()], timeout=30)
+        if sync_lfs and tplat.ptype != "local":
+            lfs_err = _sync_lfs_target(hub, clean_push_url, tenv)
+            if lfs_err:
+                log("    %s: %s" % (tname, lfs_err))
         return None
     except Exception as e:
         return "%s: %s" % (tname, str(e)[:120])
@@ -1113,6 +1229,18 @@ def _note_extras(hub, name, say=None):
     return notes
 
 
+def _note_submodule_urls(hub, name, say=None):
+    """Parse .gitmodules from HEAD so operators see exact submodule targets."""
+    rc, out, _ = P.run(["git", "show", "HEAD:.gitmodules"], cwd=hub, timeout=20)
+    if rc != 0 or not out:
+        return []
+    urls = [m.group(1).strip()
+            for m in _re.finditer(r"(?im)^\s*url\s*=\s*(.+)$", out)]
+    if urls:
+        (say or log)("  %-24s submodules: %s" % (name, ", ".join(urls[:6])))
+    return urls
+
+
 def _run_hook(what, cmd, extra_env=None, timeout=300):
     """run settings.hooks.pre/post. Returns (ok, message).
 
@@ -1527,7 +1655,7 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
 
     totals = {"routes": len(selected), "repos": 0, "ok": 0,
               "failed": 0, "partial": 0, "failures": [], "planned": [],
-              "dry_run": dry_run, "skipped": 0}
+              "synced_repos": [], "dry_run": dry_run, "skipped": 0}
 
     for route in selected:
         rname = route.get("name")
@@ -1616,6 +1744,26 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
             # that is a green dashboard for a backup that never happened
             mark_route_run(route, status="running")
         repos = _filter_repos(repos, route, want)
+        if not want:
+            paused_count = 0
+            active_repos = []
+            for r in repos:
+                rm = C.repo_meta(cfg, r["name"])
+                if rm.get("paused"):
+                    paused_count += 1
+                    continue
+                if rm.get("category") and not r.get("category"):
+                    r = dict(r)
+                    r["category"] = rm["category"]
+                active_repos.append(r)
+            if paused_count:
+                log("  paused: %d repo(s) paused individually" % paused_count)
+            repos = active_repos
+        else:
+            for r in repos:
+                rm = C.repo_meta(cfg, r["name"])
+                if rm.get("category") and not r.get("category"):
+                    r["category"] = rm["category"]
         # legacy-collision guard: two repos whose short names are equal would
         # both claim mirrors/{name}.git and mix two histories into one mirror
         claims = {}
@@ -1679,8 +1827,21 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                                                            conflict,
                                                            shared)
                 else:
-                    status, detail, errors = sync_repo(repo, source, targets,
-                                                       mode, shared)
+                    ref_filters = {
+                        "ref_include": route.get("ref_include"),
+                        "ref_exclude": route.get("ref_exclude"),
+                        "tag_include": route.get("tag_include"),
+                        "tag_exclude": route.get("tag_exclude"),
+                    }
+                    status, detail, errors = sync_repo(
+                        repo, source, targets, mode, shared,
+                        relax=bool(C.setting(cfg, "relax_protection", False)),
+                        ref_filters=ref_filters,
+                        sync_lfs=bool(route.get("sync_lfs")),
+                        sync_meta=bool(route.get("sync_meta")),
+                        sync_releases=bool(route.get("sync_releases")),
+                        sync_submodules=bool(route.get("sync_submodules")),
+                    )
             finally:
                 progress["active"].pop(repo["name"], None)
                 progress["done"] += 1
@@ -1731,8 +1892,10 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                     continue
                 if status == "ok":
                     totals["ok"] += 1
+                    totals["synced_repos"].append(repo["name"])
                 elif status == "partial":
                     totals["partial"] += 1
+                    totals["synced_repos"].append(repo["name"])
                     totals["failures"].append(
                         {"route": route.get("name"), "repo": repo["name"],
                          "error": "; ".join(errors)[:200], "partial": True})

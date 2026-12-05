@@ -1,10 +1,20 @@
 /* Platforms tab — accounts, credentials, GitHub browser login, token scopes. */
 (function () {
   var G = window.Gitsync;
-  var TYPES = ["github", "gitlab", "forgejo", "gitea", "bitbucket", "generic", "local"];
+  var TYPES = [
+    { v: "github", l: "GitHub" },
+    { v: "gitlab", l: "GitLab" },
+    { v: "codeberg", l: "Codeberg (codeberg.org)" },
+    { v: "forgejo", l: "Forgejo" },
+    { v: "gitea", l: "Gitea" },
+    { v: "bitbucket", l: "Bitbucket" },
+    { v: "generic", l: "Generic Git server" },
+    { v: "local", l: "Local folder" }
+  ];
   var DEFAULT_URLS = {
     github: "https://github.com",
     gitlab: "https://gitlab.com",
+    codeberg: "https://codeberg.org",
     forgejo: "https://codeberg.org",
     gitea: "https://gitea.example.com",
     bitbucket: "https://bitbucket.org"
@@ -200,7 +210,7 @@
     function currentValues() {
       var v = {};
       ["f-name", "f-url", "f-urltpl", "f-token", "f-owner", "f-affil",
-       "f-nsid", "f-user", "f-path", "f-sshport"].forEach(function (id) {
+       "f-nsid", "f-user", "f-path", "f-sshport", "f-sshkey"].forEach(function (id) {
         var el = document.getElementById(id);
         if (el) v[id] = el.value;
       });
@@ -222,7 +232,16 @@
       }
       if (isLocal) {
         f += G.field("Folder path", '<input type="text" id="f-path" name="folder_path" placeholder="~/git-mirrors" value="' +
-          G.esc(val("f-path", editing ? editing.path : "")) + '">', "Holds the bare *.git mirrors");
+          G.esc(val("f-path", editing ? editing.path : "")) + '">', "Holds the bare *.git mirrors or working checkouts");
+        f += G.field("Folder mode", G.select("f-localmode", (editing && editing.local_mode) || "bare", [
+          { v: "bare", l: "Bare mirror backups (recommended)" },
+          { v: "working", l: "Working checkouts (Pull / Commit / Push)" }
+        ]), "Working mode discovers checked-out folders and lets you pull or commit safely");
+        f += G.field("Folder organization", G.select("f-locallayout", (editing && editing.local_layout) || "flat", [
+          { v: "flat", l: "Flat (repo.git)" },
+          { v: "category", l: "By category (category/repo.git)" },
+          { v: "owner", l: "By owner (owner/repo.git)" }
+        ]), "Choose how new backups are grouped inside this folder");
       } else {
         if (t === "generic") {
           f += G.field("URL template", '<input type="text" id="f-urltpl" name="url_template" placeholder="https://git.example.com/{owner}/{name}.git" value="' +
@@ -251,6 +270,8 @@
         f += G.field("Protocol", G.select("f-proto", editing && editing.protocol === "ssh" ? "ssh" : "http", ["http", "ssh"]));
         f += G.field("SSH port", '<input type="number" id="f-sshport" name="ssh_port" min="1" max="65535" inputmode="numeric" value="' +
           G.esc(val("f-sshport", editing && editing.ssh_port ? editing.ssh_port : 22)) + '">', "Only used with SSH");
+        f += G.field("SSH private key (optional)", '<input type="text" id="f-sshkey" name="ssh_key" spellcheck="false" placeholder="~/.ssh/id_ed25519" value="' +
+          G.esc(val("f-sshkey", editing ? editing.ssh_key : "")) + '">', "Custom key file used when protocol is SSH");
       }
       fhost.innerHTML =
         '<section class="card mb"><div class="card-head"><h2 class="card-title">' +
@@ -280,15 +301,17 @@
       var body = {};
       if (!editing) {
         body.name = val("f-name").trim();
-        body.type = t;
+        body.type = (t === "codeberg") ? "forgejo" : t;
         if (!body.name) { G.toast("Platform needs a name", "warn"); return Promise.resolve(); }
       }
       if (t === "local") {
         body.path = val("f-path").trim();
         if (!body.path) { G.toast("Local platform needs a folder path", "warn"); return Promise.resolve(); }
+        body.local_mode = val("f-localmode") || "bare";
+        body.local_layout = val("f-locallayout") || "flat";
       } else {
         if (t === "generic") body.url_template = val("f-urltpl").trim();
-        else body.url = val("f-url").trim();
+        else body.url = val("f-url").trim() || (t === "codeberg" ? DEFAULT_URLS.codeberg : "");
         var tok = val("f-token");
         if (tok) body.token = tok;
         body.owner = val("f-owner").trim();
@@ -297,6 +320,7 @@
         if (t === "generic") body.user = val("f-user").trim();
         body.protocol = val("f-proto");
         body.ssh_port = val("f-sshport");
+        body.ssh_key = val("f-sshkey").trim();
       }
       var req = editing
         ? G.api("PUT", "/api/platforms/" + encodeURIComponent(editing.name), body)

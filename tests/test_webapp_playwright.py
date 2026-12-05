@@ -772,6 +772,308 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(menu).not_to_be_visible()
 
+    def test_11_repo_git_workbench_and_create(self):
+        """Verify New Repository panel and full 5-tab Repository Git Workbench."""
+        # Seed a real local bare repo with commits + branches + tags and mirror it into data/mirrors
+        bare_src = os.path.join(self.td, "src", "workbench-demo.git")
+        work = os.path.join(self.td, "_wb_seed")
+        subprocess.check_call(["git", "init", "--bare", "-q", bare_src])
+        subprocess.check_call(["git", "init", "-q", "-b", "main", work])
+        env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as f:
+            f.write("# Workbench Demo\nLine two\n")
+        subprocess.check_call(["git", "-C", work, "add", "-A"], env=env)
+        subprocess.check_call(["git", "-C", work, "commit", "-q", "-m", "Initial README"], env=env)
+        subprocess.check_call(["git", "-C", work, "checkout", "-q", "-b", "feature/ui"], env=env)
+        with open(os.path.join(work, "app.js"), "w", encoding="utf-8") as f:
+            f.write("console.log('hi');\n")
+        subprocess.check_call(["git", "-C", work, "add", "-A"], env=env)
+        subprocess.check_call(["git", "-C", work, "commit", "-q", "-m", "Add app.js"], env=env)
+        subprocess.check_call(["git", "-C", work, "push", "-q", bare_src, "--all"], env=env)
+        subprocess.check_call(["git", "-C", bare_src, "symbolic-ref", "HEAD", "refs/heads/main"])
+        shutil.rmtree(work)
+
+        os.makedirs(C.MIRROR_DIR, exist_ok=True)
+        shutil.copytree(bare_src, os.path.join(C.MIRROR_DIR, "workbench-demo.git"))
+
+        self._login()
+        self.page.goto(f"{self.base_url}/repos.html")
+        self.page.wait_for_load_state("networkidle")
+
+        # 1) Open + New repository panel and create a repo cleanly on src_local
+        self.page.click("#r-create-toggle")
+        expect(self.page.locator("#r-create-panel")).to_be_visible()
+        self.page.fill("#rc-name", "fresh-app")
+        self.page.fill("#rc-desc", "Fresh newbie repo")
+        # Ensure src_local checkbox is checked and uncheck github_demo/dst_local if any
+        for cb in self.page.locator("#rc-plats input[type=checkbox]").all():
+            val = cb.get_attribute("value")
+            if val == "src_local":
+                cb.check()
+            else:
+                cb.uncheck()
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "19_new_repo_panel.png"))
+        self.page.click("#rc-submit")
+        self.page.wait_for_timeout(400)
+        expect(self.page.locator("#r-list")).to_contain_text("fresh-app")
+
+        # 2) Open workbench on workbench-demo
+        demo_row = self.page.locator("#r-list button[data-open-wb='workbench-demo']").first
+        expect(demo_row).to_be_visible()
+        demo_row.click()
+        expect(self.page.locator("#r-workbench")).to_be_visible()
+        expect(self.page.locator("#wb-tree")).to_contain_text("README.md")
+        self.page.locator("#wb-tree button[data-open-file='README.md']").click()
+        expect(self.page.locator("#wb-blob")).to_contain_text("Workbench Demo")
+        self.assertLessEqual(
+            self.page.evaluate("document.documentElement.scrollWidth"),
+            self.page.evaluate("window.innerWidth"),
+        )
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "20_workbench_files.png"))
+
+        # 3) Branches & Tags tab -> create a branch
+        self.page.locator("#wb-tabs button", has_text="Branches & Tags").click()
+        expect(self.page.locator("#wb-new-br")).to_be_visible()
+        self.page.fill("#wb-new-br", "qa/smoke")
+        self.page.click("#wb-br-create")
+        self.page.wait_for_timeout(400)
+        expect(self.page.locator("#wb-body")).to_contain_text("qa/smoke")
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "21_workbench_refs.png"))
+
+        # 4) Commits & Compare tab -> compare main vs feature/ui
+        self.page.locator("#wb-tabs button", has_text="Commits & Compare").click()
+        expect(self.page.locator("#wb-cmp-go")).to_be_visible()
+        self.page.click("#wb-cmp-go")
+        expect(self.page.locator("#wb-diff-out")).to_contain_text("ahead")
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "22_workbench_commits.png"))
+
+        # 5) Settings & Info + Tools & Local tabs render cleanly without overflow
+        self.page.locator("#wb-tabs button", has_text="Settings & Info").click()
+        expect(self.page.locator("#wb-body .danger-zone")).to_be_visible()
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "23_workbench_settings.png"))
+        self.page.locator("#wb-tabs button", has_text="Tools & Local").click()
+        expect(self.page.locator("#wb-body")).to_contain_text("Git Bundle")
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "24_workbench_tools.png"))
+
+        # Close workbench cleanly
+        self.page.click("#wb-back")
+        expect(self.page.locator("#r-browse-main")).to_be_visible()
+
+    def test_12_compare_verify_routes_platforms_and_tools(self):
+        """Verify Compare & Cleanup (Verify report + Conflict modal), Platforms, Routes, and Tools controls."""
+        self._login()
+
+        # 1) Compare & Cleanup tab -> Verify report + missing/conflict resolver
+        self.page.goto(f"{self.base_url}/repos.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("#r-subtabs button", has_text="Compare & Cleanup").click()
+        expect(self.page.locator("#r-verify-btn")).to_be_visible()
+        self.page.click("#r-verify-btn")
+        expect(self.page.locator("#r-verify-report")).to_be_visible()
+
+        # 2) Platforms page -> Add form shows Folder mode + SSH key fields
+        self.page.goto(f"{self.base_url}/platforms.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.click("#add-btn")
+        expect(self.page.locator("#f-name")).to_be_visible()
+        # Switch type to GitHub to expose SSH private key field
+        self.page.locator("#f-type").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="github").click()
+        expect(self.page.locator("#f-sshkey")).to_be_visible()
+
+        # 3) Routes page -> Edit first route shows collapsible Advanced Git rules
+        self.page.goto(f"{self.base_url}/routes.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("#routes-host button", has_text="Edit").first.click()
+        adv = self.page.locator("details.adv-box")
+        expect(adv).to_be_visible()
+        adv.locator("summary").click()
+        expect(self.page.locator("#e-refinc")).to_be_visible()
+
+        # 4) Settings Maintenance -> Delete orphans button renders and prompts confirm
+        self.page.goto(f"{self.base_url}/tools.html")
+        self.page.wait_for_load_state("networkidle")
+        prune_btn = self.page.locator("button[data-run='prune_orphans']")
+        expect(prune_btn).to_be_visible()
+        prune_btn.click()
+        expect(self.page.locator("dialog[open]")).to_be_visible()
+        self.page.keyboard.press("Escape")
+
+    def test_13_repoherder_features_and_polished_layouts(self):
+        """Verify Categories, Per-Repo Pause, Quick-Add Branch Probe, Codeberg preset, Local layout, and Slack/Event filters."""
+        self._login()
+
+        # 1) Platforms -> Codeberg preset pre-fills URL + Local Folder organization
+        self.page.goto(f"{self.base_url}/platforms.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.click("#add-btn")
+        self.page.locator("#f-type").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="Codeberg").click()
+        self.assertEqual(self.page.locator("#f-url").get_attribute("placeholder"), "https://codeberg.org")
+        self.page.locator("#f-type").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="Local folder").click()
+        expect(self.page.locator("#f-locallayout")).to_be_attached()
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "27_platforms_codeberg_layout.png"))
+
+        # 2) Settings -> Notifications shows Slack + Event/Repo Filters in balanced 2-col grid
+        self.page.goto(f"{self.base_url}/settings.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("[role='tab']", has_text="Notifications").click()
+        expect(self.page.locator("#n-slack")).to_be_visible()
+        expect(self.page.locator("#n-repos")).to_be_visible()
+        expect(self.page.locator(".n-ev").first).to_be_visible()
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "25_notify_slack_filters.png"))
+
+        # 3) Repositories -> Add by URL enhanced panel + Pause button & Category badge
+        self.page.goto(f"{self.base_url}/repos.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.click("#r-quick-toggle")
+        expect(self.page.locator("#rq-cat")).to_be_visible()
+        expect(self.page.locator("#rq-probe")).to_be_visible()
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "26_repos_categories_quickadd.png"))
+
+        # Save a category + pause via first Pause button if repos exist
+        pause_btn = self.page.locator("#r-list button[data-pause-one]").first
+        if pause_btn.count() > 0:
+            pause_btn.click()
+            self.page.wait_for_timeout(350)
+            expect(self.page.locator("#r-list")).to_contain_text("paused")
+
+    def test_14_full_browser_interactive_e2e_zero_errors(self):
+        """Full interactive browser verification: design tokens, live saves, working actions, zero console/5xx errors."""
+        # Ensure a repo + hub mirror exist for interactive Workbench tests
+        bare_repo = os.path.join(self.td, "src", "e2e-full.git")
+        work_tmp = os.path.join(self.td, "_e2e_seed")
+        if not os.path.isdir(bare_repo):
+            subprocess.check_call(["git", "init", "--bare", "-q", bare_repo])
+            subprocess.check_call(["git", "init", "-q", "-b", "main", work_tmp])
+            env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+            with open(os.path.join(work_tmp, "README.md"), "w", encoding="utf-8") as f:
+                f.write("# E2E Full\n")
+            subprocess.check_call(["git", "-C", work_tmp, "add", "-A"], env=env)
+            subprocess.check_call(["git", "-C", work_tmp, "commit", "-q", "-m", "Init"], env=env)
+            subprocess.check_call(["git", "-C", work_tmp, "push", "-q", bare_repo, "--all"], env=env)
+            subprocess.check_call(["git", "-C", bare_repo, "symbolic-ref", "HEAD", "refs/heads/main"])
+            shutil.rmtree(work_tmp)
+        hub_copy = os.path.join(C.MIRROR_DIR, "e2e-full.git")
+        if not os.path.isdir(hub_copy):
+            os.makedirs(C.MIRROR_DIR, exist_ok=True)
+            shutil.copytree(bare_repo, hub_copy)
+
+        self._login()
+
+        page_errors = []
+        console_errors = []
+        http_5xx = []
+
+        self.page.on("pageerror", lambda err: page_errors.append(str(err)))
+        self.page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        self.page.on("response", lambda res: http_5xx.append(f"{res.status} {res.url}") if res.status >= 500 else None)
+
+        # 1) Verify computed dark-slate design tokens on Dashboard
+        self.page.goto(f"{self.base_url}/index.html")
+        self.page.wait_for_load_state("networkidle")
+        styles = self.page.evaluate("""() => {
+            const b = getComputedStyle(document.body);
+            const c = getComputedStyle(document.querySelector('.card'));
+            return {
+                bodyBg: b.backgroundColor,
+                bodyColor: b.color,
+                cardBg: c.backgroundColor,
+                cardBorder: c.borderTopWidth + ' ' + c.borderTopColor,
+                overflowX: document.documentElement.scrollWidth <= window.innerWidth
+            };
+        }""")
+        self.assertEqual(styles["bodyBg"], "rgb(13, 17, 23)")
+        self.assertNotEqual(styles["cardBg"], styles["bodyBg"])
+        self.assertTrue(styles["overflowX"])
+
+        # 2) Settings -> Notifications: save Slack + events + repo filters and verify reload persistence
+        self.page.goto(f"{self.base_url}/settings.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("[role='tab']", has_text="Notifications").click()
+        self.page.fill("#n-slack", "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX")
+        self.page.locator(".n-ev[value='updated']").check()
+        self.page.locator(".n-ev[value='error']").check()
+        self.page.fill("#n-repos", "e2e-full")
+        self.page.click("#notify-save")
+        self.page.wait_for_timeout(400)
+        expect(self.page.locator("#n-b-slack")).to_contain_text("configured")
+        self.page.reload()
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("[role='tab']", has_text="Notifications").click()
+        expect(self.page.locator("#n-b-slack")).to_contain_text("configured")
+        self.assertTrue(self.page.locator(".n-ev[value='updated']").is_checked())
+        self.assertEqual(self.page.locator("#n-repos").input_value(), "e2e-full")
+
+        # 3) Platforms: create working+category local platform cleanly, verify row, then delete it
+        wk_dir = os.path.join(self.td, "e2e_wk")
+        self.page.goto(f"{self.base_url}/platforms.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.click("#add-btn")
+        self.page.fill("#f-name", "local-wk-e2e")
+        self.page.locator("#f-type").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="Local folder").click()
+        self.page.fill("#f-path", wk_dir)
+        self.page.locator("#f-localmode").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="Working checkouts").click()
+        self.page.locator("#f-locallayout").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="By category").click()
+        self.page.click("#f-save")
+        self.page.wait_for_timeout(500)
+        expect(self.page.locator("#plats-table")).to_contain_text("local-wk-e2e")
+        row = self.page.locator("#plats-table tr", has_text="local-wk-e2e")
+        row.locator("button", has_text="Delete").click()
+        expect(self.page.locator("dialog[open]")).to_be_visible()
+        self.page.locator("dialog[open] button.danger").click()
+        self.page.wait_for_timeout(400)
+        expect(self.page.locator("#plats-table")).not_to_contain_text("local-wk-e2e")
+
+        # 4) Sync & Routes: edit route + save Advanced Git rules -> verify badges
+        self.page.goto(f"{self.base_url}/routes.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.locator("#routes-host button", has_text="Edit").first.click()
+        self.page.locator("details.adv-box summary").click()
+        self.page.fill("#e-refinc", "main")
+        self.page.locator("#e-lfs").check()
+        self.page.click("#e-save")
+        self.page.wait_for_timeout(400)
+        expect(self.page.locator("#routes-host")).to_contain_text("LFS")
+
+        # 5) Repositories + Workbench: save category, filter category, run fsck & gc tools
+        self.page.goto(f"{self.base_url}/repos.html")
+        self.page.wait_for_load_state("networkidle")
+        self.page.click("#r-refresh-list")
+        self.page.wait_for_timeout(400)
+        btn = self.page.locator("#r-list button[data-open-wb='e2e-full']").first
+        expect(btn).to_be_visible()
+        btn.click()
+        expect(self.page.locator("#r-workbench")).to_be_visible()
+
+        self.page.locator("#wb-tabs button", has_text="Settings & Info").click()
+        self.page.fill("#wb-local-cat", "CoreTools")
+        self.page.click("#wb-local-meta-save")
+        self.page.wait_for_timeout(400)
+
+        self.page.locator("#wb-tabs button", has_text="Tools & Local").click()
+        self.page.locator("#wb-body button[data-m='fsck']").click()
+        expect(self.page.locator("#wb-tool-out")).to_contain_text("ok (no errors)")
+        self.page.locator("#wb-body button[data-m='gc']").click()
+        expect(self.page.locator("#wb-tool-out")).to_contain_text("Reclaimed")
+
+        self.page.click("#wb-back")
+        expect(self.page.locator("#r-list")).to_contain_text("CoreTools")
+        self.page.locator("#r-cat").locator("..").locator(".gs-sel-btn").click()
+        self.page.locator(".gs-sel-menu .gs-sel-opt", has_text="CoreTools").click()
+        expect(self.page.locator("#r-list")).to_contain_text("e2e-full")
+
+        # Assert zero browser/runtime errors throughout all flows
+        self.assertEqual(page_errors, [], f"Uncaught JS page errors: {page_errors}")
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(http_5xx, [], f"Server 5xx errors: {http_5xx}")
+
 
 if __name__ == "__main__":
     unittest.main()

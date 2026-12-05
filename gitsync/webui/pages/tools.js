@@ -50,6 +50,7 @@
             '<div class="actions">' +
               '<button class="btn sm" data-run="disk" type="button">Check disk usage</button>' +
               '<button class="btn sm" data-run="gc" type="button">Clean cache (GC)</button>' +
+              '<button class="btn sm danger" data-run="prune_orphans" type="button">Delete orphans</button>' +
             '</div>' +
           '</div>' +
         '</section>' +
@@ -230,6 +231,17 @@
         if (checked("m-fix-dry")) { body.dry_run = true; label = "fix --dry-run"; }
       } else if (kind === "disk") {
         body = { top: val("disk-top"), orphans: checked("disk-orphans") }; label = "disk";
+      } else if (kind === "prune_orphans") {
+        return G.modalConfirm({
+          title: "Delete orphaned hub mirrors?",
+          message: "Deletes cached hub mirrors whose repositories no longer exist on any enabled route's source. Remote platforms are untouched.",
+          confirmText: "Delete orphans",
+          danger: true
+        }).then(function (ok) {
+          if (!ok) return;
+          return G.api("POST", "/api/jobs", { kind: "prune_orphans" })
+            .then(function (r) { showOut("prune orphans", r.job_id); }).catch(handleErr);
+        });
       } else if (kind === "gc") {
         return G.modalConfirm({
           title: "Reclaim mirror space",

@@ -284,8 +284,8 @@
             f("Discord webhook URL", '<input type="password" id="n-discord" autocomplete="off" spellcheck="false" placeholder="Leave blank to keep stored URL">') +
           '</section>' +
           '<section class="card">' +
-            '<div class="card-head"><h2 class="card-title">Generic Webhook</h2><span id="n-b-webhook"></span></div>' +
-            f("Webhook URL", '<input type="password" id="n-webhook" autocomplete="off" spellcheck="false" placeholder="https://example.com/hooks/gitsync">') +
+            '<div class="card-head"><h2 class="card-title">Slack</h2><span id="n-b-slack"></span></div>' +
+            f("Slack webhook URL", '<input type="password" id="n-slack" autocomplete="off" spellcheck="false" placeholder="https://hooks.slack.com/services/...">') +
           '</section>' +
           '<section class="card">' +
             '<div class="card-head"><h2 class="card-title">Telegram</h2><span id="n-b-telegram"></span></div>' +
@@ -299,6 +299,21 @@
             '<div class="form-grid">' +
               f("Topic URL", '<input type="password" id="n-ntfy" autocomplete="off" spellcheck="false" placeholder="https://ntfy.sh/my-topic">') +
               f("Access token (optional)", '<input type="password" id="n-ntfytoken" autocomplete="off" spellcheck="false" placeholder="For protected topics">') +
+            '</div>' +
+          '</section>' +
+          '<section class="card">' +
+            '<div class="card-head"><h2 class="card-title">Generic Webhook</h2><span id="n-b-webhook"></span></div>' +
+            f("Webhook URL", '<input type="password" id="n-webhook" autocomplete="off" spellcheck="false" placeholder="https://example.com/hooks/gitsync">') +
+          '</section>' +
+          '<section class="card">' +
+            '<div class="card-head"><h2 class="card-title">Filter notifications (optional)</h2></div>' +
+            '<div class="form-grid">' +
+              '<div class="field"><label>Events (blank = all)</label><div class="check-group">' +
+                '<label class="check"><input type="checkbox" class="n-ev" value="updated"> Updated</label>' +
+                '<label class="check"><input type="checkbox" class="n-ev" value="diverged"> Diverged</label>' +
+                '<label class="check"><input type="checkbox" class="n-ev" value="error"> Error</label>' +
+              '</div></div>' +
+              f("Repositories (optional)", '<input type="text" id="n-repos" spellcheck="false" placeholder="e.g. gitsync,notes">', "Comma-separated repo names (blank = all)") +
             '</div>' +
           '</section>' +
         '</div>' +
@@ -348,9 +363,14 @@
         host.querySelector("#n-smtpfrom").value = N.smtp_from || "";
         host.querySelector("#n-smtpto").value = N.smtp_to || "";
         host.querySelector("#n-smtptls").checked = N.smtp_tls !== false;
-        ["#n-discord", "#n-tgtoken", "#n-ntfy", "#n-ntfytoken", "#n-webhook", "#n-smtppass"].forEach(function (sel) {
+        ["#n-discord", "#n-slack", "#n-tgtoken", "#n-ntfy", "#n-ntfytoken", "#n-webhook", "#n-smtppass"].forEach(function (sel) {
           var el = host.querySelector(sel); if (el) el.value = "";
         });
+        var evSet = {};
+        (N.events || []).forEach(function (e) { evSet[e] = true; });
+        host.querySelectorAll(".n-ev").forEach(function (c) { c.checked = !!evSet[c.value]; });
+        var nr = host.querySelector("#n-repos");
+        if (nr) nr.value = (N.repos || []).join(", ");
 
         var st = host.querySelector("#n-state");
         if (N.problem) { st.textContent = "· " + N.problem; st.className = "u-fs12 bad"; }
@@ -358,6 +378,7 @@
         else { st.textContent = "· No channel set"; st.className = "muted u-fs12"; }
 
         channelStatus(host.querySelector("#n-b-discord"), N.discord_set, "discord");
+        channelStatus(host.querySelector("#n-b-slack"), N.slack_set, "slack");
         channelStatus(host.querySelector("#n-b-telegram"), N.telegram_set, "telegram");
         channelStatus(host.querySelector("#n-b-ntfy"), N.ntfy_set, "ntfy");
         channelStatus(host.querySelector("#n-b-webhook"), N.webhook_set, "webhook");
@@ -395,6 +416,10 @@
       };
       var dv = host.querySelector("#n-discord").value.trim();
       if (dv) body.discord_webhook = dv;
+      var sv = host.querySelector("#n-slack").value.trim();
+      if (sv) body.slack_webhook = sv;
+      body.notify_events = Array.prototype.slice.call(host.querySelectorAll(".n-ev:checked")).map(function (c) { return c.value; });
+      body.notify_repos = host.querySelector("#n-repos").value.trim();
       var tv = host.querySelector("#n-tgtoken").value.trim();
       var cv = host.querySelector("#n-tgchat").value.trim();
       if (tv) body.telegram_token = tv;
