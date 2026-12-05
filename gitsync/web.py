@@ -1004,6 +1004,8 @@ def _route_view(cfg, r):
             "exclude": list(r.get("exclude") or []),
             "include_file": r.get("include_file", ""),
             "workers": r.get("workers"), "mode": r.get("mode"),
+            "auto_prune": r.get("auto_prune"),
+            "effective_auto_prune": C.route_auto_prune(cfg, r),
             "mesh_conflict": r.get("mesh_conflict"),
             "effective_mode": C.route_mode(cfg, r),
             "notify_on": r.get("notify_on") or "",
@@ -2648,6 +2650,11 @@ def h_route_add(handler):
                         raise _Http(400, "workers must be a number")
                 else:
                     route[key] = v
+        if "auto_prune" in b and b["auto_prune"] not in (None, "", "inherit"):
+            ap = bool(b["auto_prune"])
+            route["auto_prune"] = ap
+            if ap and route.get("direction") != "mesh" and route.get("mode", cfg.get("settings", {}).get("mode")) == "full":
+                route["prune_repos"] = list(targets)
         cfg.setdefault("routes", []).append(route)
         _audit("route added: %s" % name)
         _drop_compare_cache()
@@ -2740,7 +2747,7 @@ def h_route_edit(handler, name):
                 raise _Http(400, "invalid notify mode")
             else:
                 route["notify_on"] = v
-        for key in ("include_forks", "skip_archived", "skip_empty"):
+        for key in ("include_forks", "skip_archived", "skip_empty", "auto_prune"):
             if key in b:
                 v = b[key]
                 if v in (None, "", "inherit"):
@@ -2762,6 +2769,9 @@ def h_route_edit(handler, name):
                 route["prune_repos"] = sorted(set(want))
             else:
                 route.pop("prune_repos", None)
+        elif b.get("auto_prune") is True and route.get("direction") != "mesh":
+            if not route.get("prune_repos"):
+                route["prune_repos"] = sorted(set(route.get("targets") or []))
         _audit("route edited: %s" % name)
         _drop_compare_cache()
         return {"ok": True, "route": _route_view(cfg, route)}
@@ -3017,6 +3027,9 @@ def h_settings_put(handler):
         st = cfg.setdefault("settings", {})
         _apply_setting(st, "workers", b, int, [1, 2, 4, 8])
         _apply_setting(st, "mode", b, str, ["safe", "full"])
+        _apply_setting(st, "auto_prune", b, bool)
+        if st.get("mode") == "safe":
+            st["auto_prune"] = False
         _apply_setting(st, "mesh_conflict", b, str, ["newest", "skip"])
         _apply_setting(st, "schedule", b, str, list(C.SCHEDULES))
         _apply_setting(st, "include_forks", b, bool)
@@ -3025,6 +3038,17 @@ def h_settings_put(handler):
         _apply_setting(st, "token_warn_days", b, int, [7, 14, 30, 60, 90])
         _apply_setting(st, "min_free_gb", b, float,
                        [0, 0.25, 0.5, 1, 2, 5, 10])
+        if b.get("apply_to_routes"):
+            for r in cfg.get("routes", []):
+                for k in ("mode", "auto_prune", "schedule", "workers",
+                          "mesh_conflict", "include_forks"):
+                    r.pop(k, None)
+                if r.get("direction") != "mesh":
+                    if st.get("mode") == "full" and st.get("auto_prune"):
+                        r["prune_repos"] = sorted(set(r.get("targets") or []))
+                    else:
+                        r.pop("prune_repos", None)
+            _drop_compare_cache()
         for key, name in (("hook_pre", "pre"), ("hook_post", "post")):
             if key in b:
                 hooks = st.setdefault("hooks", {})

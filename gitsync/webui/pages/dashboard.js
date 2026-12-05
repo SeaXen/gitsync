@@ -514,7 +514,10 @@
   }
 
   function cleanSchedLabel(sched) {
-    return String(sched || "manual").replace(/,\s*next\s+.*$/i, "").trim();
+    return String(sched || "manual")
+      .replace(/,\s*next\s+.*$/i, "")
+      .replace(/:\s*active$/i, "")
+      .trim();
   }
 
   function updateDashSub() {
@@ -550,7 +553,7 @@
       card.innerHTML =
         '<div class="stat-k">Next sync</div>' +
         '<div class="stat-v ' + schedCls + '">' + G.esc(schedVal) + "</div>" +
-        '<div class="stat-d" title="' + G.esc(detail) + '">' + G.esc(detail) + "</div>";
+        '<div class="stat-d"><span title="' + G.esc(detail) + '">' + G.esc(detail) + "</span></div>";
     }
   }
 
@@ -620,11 +623,16 @@
         return t.level === "expired" || t.level === "critical" || t.level === "warning";
       });
       var tokCls = d.token_bad ? "bad" : (badToks.length ? "warn" : "ok");
+      var tokDetail = d.token_summary || "checked";
+      if (badToks.length) {
+        tokDetail = badToks.length + " token" + (badToks.length === 1 ? " needs" : "s need") +
+          " attention (" + badToks.map(function (t) { return t.platform || t.name; }).filter(Boolean).join(", ") + ")";
+      }
       tokCard.innerHTML =
         '<div class="stat-k">Token health</div>' +
         '<div class="stat-v ' + tokCls + '">' + (d.token_bad ? "Needs fix" : (badToks.length ? badToks.length + " warning" : "Healthy")) + "</div>" +
-        '<div class="stat-d"><span class="truncate" title="' + G.esc(d.token_summary) + '">' +
-          G.esc(d.token_summary || "checked") + "</span></div>";
+        '<div class="stat-d"><span title="' + G.esc(tokDetail) + '">' +
+          G.esc(tokDetail) + "</span></div>";
     }
   }
 
@@ -636,8 +644,9 @@
     var live = rows.filter(function (r) { return r.enabled && r.ok; }).length;
     var totalRepos = rows.reduce(function (n, r) { return n + (r.repo_count || 0); }, 0);
     if (lbl) {
-      lbl.innerHTML = '<span>Sites · ' + live + "/" + rows.length + " connected · " + totalRepos + ' repos</span>' +
-        '<a href="platforms.html" class="u-notransform">Manage →</a>';
+      lbl.innerHTML = '<div class="card-head-title"><h2 class="card-title">Sites</h2>' +
+        '<span class="muted u-fs12">' + live + "/" + rows.length + " connected · " + totalRepos + ' repos</span></div>' +
+        '<div class="card-head-actions"><a href="platforms.html">Manage →</a></div>';
     }
     if (!rows.length) {
       host.innerHTML = G.emptyState("No platforms", "Add a site to start backing up.",
@@ -648,19 +657,27 @@
       var dot = !r.enabled ? "off" : (r.ok ? "" : "bad");
       var right;
       if (!r.enabled) {
-        right = '<span class="muted">disabled</span>';
+        right = '<span class="muted u-fs12">disabled</span>';
       } else if (r.ok) {
-        right = (r.repo_count === null ? "?" : r.repo_count + " repos") +
-          ' <button type="button" class="linkbtn muted u-fs12" data-repos="' + G.esc(r.name) +
-          '" aria-expanded="false">browse ▾</button>';
+        right = '<span class="mono muted u-fs12">' + (r.repo_count === null ? "?" : r.repo_count + " repos") + "</span>" +
+          ' <button type="button" class="linkbtn u-fs12" data-repos="' + G.esc(r.name) +
+          '" aria-expanded="false"><span>Browse</span>' + G.I.caretd + "</button>";
       } else {
-        right = '<span class="bad" title="' + G.esc(r.info) + '">' + G.esc(G.cleanError(r.info)) + "</span>" +
-          ' <button type="button" class="linkbtn u-fs12" data-err="' + idx + '">details</button>';
+        right = '<span class="badge bad">error</span>';
       }
-      return '<div class="row u-py2">' +
-        '<span class="u-row8"><i class="dot ' + dot + '"></i><strong>' + G.esc(r.name) +
-          '</strong> <span class="badge muted">' + G.esc(r.type) + "</span></span>" +
-        '<span class="mono u-fs12">' + right + "</span>" +
+      var errLine = (!r.ok && r.enabled && r.info)
+        ? '<div class="list-row-err" title="' + G.esc(r.info) + '">' +
+            '<span>' + G.esc(G.cleanError(r.info)) + "</span>" +
+            '<button type="button" class="linkbtn u-fs12" data-err="' + idx + '">Details</button>' +
+          "</div>"
+        : "";
+      return '<div class="list-row">' +
+        '<div class="grow">' +
+          '<div class="u-row8"><i class="dot ' + dot + '"></i><strong>' + G.esc(r.name) +
+            '</strong> <span class="badge muted">' + G.esc(r.type) + "</span></div>" +
+          errLine +
+        "</div>" +
+        '<div class="u-row8 nowrap">' + right + "</div>" +
         "</div>" +
         '<div class="repo-list" data-repolist="' + G.esc(r.name) + '" hidden></div>';
     }).join("");
@@ -682,17 +699,17 @@
     host.querySelectorAll("[data-repos]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var name = btn.getAttribute("data-repos");
-        var row = btn.closest(".row");
+        var row = btn.closest(".list-row");
         var list = row ? row.nextElementSibling : null;
         if (!list) return;
         if (!list.hidden) {
-          list.hidden = true; btn.textContent = "browse ▾"; btn.setAttribute("aria-expanded", "false"); return;
+          list.hidden = true; btn.innerHTML = "<span>Browse</span>" + G.I.caretd; btn.setAttribute("aria-expanded", "false"); return;
         }
         if (list.dataset.loaded) {
-          list.hidden = false; btn.textContent = "browse ▴"; btn.setAttribute("aria-expanded", "true"); return;
+          list.hidden = false; btn.innerHTML = "<span>Hide</span>" + G.I.caretd; btn.setAttribute("aria-expanded", "true"); return;
         }
         list.textContent = "loading…";
-        list.hidden = false; btn.textContent = "browse ▴"; btn.setAttribute("aria-expanded", "true");
+        list.hidden = false; btn.innerHTML = "<span>Hide</span>" + G.I.caretd; btn.setAttribute("aria-expanded", "true");
         G.api("GET", "/api/repos?platform=" + encodeURIComponent(name)).then(function (res) {
           var repos = (res.repos || []).slice(0, 40);
           list.dataset.loaded = "1";
@@ -724,21 +741,21 @@
       var lastChip = lastSt
         ? '<span class="badge ' + (lastSt === "ok" ? "ok" : lastSt === "partial" ? "warn" : "bad") + '">' + G.esc(lastSt) + "</span>"
         : "";
-      return '<div class="row u-py2">' +
-        '<div class="u-col4">' +
-          '<div class="u-row6">' +
+      return '<div class="list-row">' +
+        '<div class="u-col4 grow">' +
+          '<div class="u-row8">' +
             '<strong>' + G.esc(r.name) + '</strong>' +
             '<span class="mono muted u-fs12">' + G.esc(r.source) + " " + arrow + " " + G.esc(r.targets.join(", ")) + "</span>" +
           "</div>" +
           '<div class="u-row6">' +
             '<span class="badge ' + (mode === "full" ? "warn" : "muted") + '">' + G.esc(mode) + "</span>" +
-            '<span class="badge muted">' + G.esc(r.effective_schedule) + "</span>" +
+            '<span class="muted u-fs12">' + G.esc(r.effective_schedule) + "</span>" +
             (!r.enabled ? '<span class="badge warn">paused</span>' : lastChip) +
           "</div>" +
         "</div>" +
-        '<div class="actions">' +
+        '<div class="actions-nowrap">' +
           '<button class="btn sm" data-r-dry="' + G.esc(r.name) + '" type="button">Dry run</button>' +
-          '<button class="btn sm primary" data-r-run="' + G.esc(r.name) + '" type="button">Run</button>' +
+          '<button class="btn sm" data-r-run="' + G.esc(r.name) + '" type="button">' + G.I.play + '<span>Run</span></button>' +
         "</div></div>";
     }).join("");
 
@@ -794,17 +811,17 @@
         '</div>' +
         '<div class="split-2">' +
           '<section class="card" id="plats-card">' +
-            '<p class="label" id="plats-label"><span>Sites</span><a href="platforms.html" class="u-notransform">Manage →</a></p>' +
-            '<div class="stack" id="plats-body">' + G.loading() + '</div>' +
+            '<div class="card-head" id="plats-label"><div class="card-head-title"><h2 class="card-title">Sites</h2></div><div class="card-head-actions"><a href="platforms.html">Manage →</a></div></div>' +
+            '<div class="list-rows" id="plats-body">' + G.loading() + '</div>' +
           '</section>' +
           '<section class="card" id="routes-card">' +
-            '<p class="label"><span>Routes</span><a href="routes.html" class="u-notransform">Manage →</a></p>' +
-            '<div class="stack" id="routes-body">' + G.loading() + '</div>' +
+            '<div class="card-head"><div class="card-head-title"><h2 class="card-title">Routes</h2></div><div class="card-head-actions"><a href="routes.html">Manage →</a></div></div>' +
+            '<div class="list-rows" id="routes-body">' + G.loading() + '</div>' +
           '</section>' +
         '</div>' +
         '<section class="card" id="log-card">' +
-          '<p class="label"><span>Recent activity</span><a href="log.html" class="u-notransform">Full log &amp; history →</a></p>' +
-          '<div class="mono log" id="logtail" tabindex="0" role="region" aria-label="Recent log output">' + G.loading() + '</div>' +
+          '<div class="card-head"><div class="card-head-title"><h2 class="card-title">Recent activity</h2></div><div class="card-head-actions"><a href="log.html">Full log &amp; history →</a></div></div>' +
+          '<div class="viewer log" id="logtail" tabindex="0" role="region" aria-label="Recent log output">' + G.loading() + '</div>' +
         '</section>' +
       '</div>';
 

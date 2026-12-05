@@ -60,12 +60,14 @@
               '</div>' +
             '</div>' +
           '</div>' +
-          '<div class="row mb">' +
-            '<div class="filter-pills" role="group" aria-label="Mirror status filter">' +
-              '<button type="button" class="pill-btn on" data-sf="all">All</button>' +
-              '<button type="button" class="pill-btn" data-sf="mirrored">Mirrored</button>' +
-              '<button type="button" class="pill-btn" data-sf="unmirrored">Not mirrored</button>' +
-              '<label class="check u-ml8"><input type="checkbox" id="r-forks" name="include_forks"> Include forks</label>' +
+          '<div class="row toolbar-sep mb">' +
+            '<div class="u-row8">' +
+              '<div class="filter-pills" role="group" aria-label="Mirror status filter">' +
+                '<button type="button" class="pill-btn on" data-sf="all">All</button>' +
+                '<button type="button" class="pill-btn" data-sf="mirrored">Mirrored</button>' +
+                '<button type="button" class="pill-btn" data-sf="unmirrored">Not mirrored</button>' +
+              '</div>' +
+              '<label class="check"><input type="checkbox" id="r-forks" name="include_forks"> Include forks</label>' +
             '</div>' +
             '<div class="actions">' +
               '<button class="btn sm" id="r-all" type="button">Select all</button>' +
@@ -73,7 +75,7 @@
               '<button class="btn sm" id="r-refresh-list" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
             '</div>' +
           '</div>' +
-          '<div id="r-list">' + G.loading("Listing repositories…") + '</div>' +
+          '<div id="r-list" class="toolbar-sep">' + G.loading("Listing repositories…") + '</div>' +
         '</section>' +
         '<section class="card hide" id="r-actions">' +
           '<div class="bar">' +
@@ -95,14 +97,15 @@
             '<div id="r-cmp-route-wrap" class="u-min200">' +
               G.field("Route", '<select id="r-cmp-route" name="route"></select>') + '</div>' +
             '<div class="grow u-min180">' +
-              G.field("Filter repository", '<input type="search" id="r-cmp-q" name="cmp_filter" autocomplete="off" placeholder="Filter matrix">') + '</div>' +
+              G.field("Filter repository", '<input type="search" id="r-cmp-q" name="cmp_filter" autocomplete="off" placeholder="Search matrix">') + '</div>' +
             '<div class="actions">' +
-              '<button class="btn sm" id="r-cmp-again" type="button">' + G.I.refresh + '<span>Compare now</span></button>' +
-              '<button class="btn sm" id="r-verify-btn" type="button">' + G.I.shield + '<span>Verify backup</span></button>' +
-              '<button class="btn sm warn" id="r-fix-btn" type="button">Fix drift</button>' +
+              '<button class="btn sm" id="r-cmp-again" type="button">' + G.I.refresh + '<span>Check sync status</span></button>' +
+              '<button class="btn sm" id="r-verify-btn" type="button">' + G.I.shield + '<span>Verify integrity</span></button>' +
+              '<button class="btn sm warn" id="r-fix-btn" type="button">Repair out-of-sync</button>' +
             '</div>' +
           '</div>' +
-          '<div id="r-cmp-body">' + G.loading("Comparing commits across sites…") + '</div>' +
+          '<p class="muted u-fs12 u-mt2 mb">Checks if target commits match your source, repairs out-of-sync repos, and lets you remove extra repos on targets.</p>' +
+          '<div id="r-cmp-body" class="toolbar-sep">' + G.loading("Checking commit status across sites…") + '</div>' +
         '</section>' +
       '</div>' +
 
@@ -593,7 +596,7 @@
     if (!total) return "";
     var allowed = (d.prune_repos || []);
     if (!allowed.length) {
-      return '<p class="muted u-fs125 u-mt14">To delete extra target repositories, enable "Delete extra repos" for the target in <a href="routes.html">Sync &amp; Routes</a> (full mode only).</p>';
+      return '<p class="muted u-fs125 u-mt14">To delete extra target repositories during sync, select <strong>Full 1:1</strong> in <a href="settings.html">Settings</a> (or enable target cleanup in <a href="routes.html">Sync &amp; Routes</a>).</p>';
     }
     var groups = Object.keys(extra).map(function (t) {
       return '<div class="mt"><div class="row"><span><strong>' + G.esc(t) +

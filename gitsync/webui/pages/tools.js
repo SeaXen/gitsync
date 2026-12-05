@@ -10,91 +10,98 @@
     host.innerHTML =
       '<div class="grid">' +
         '<section class="card">' +
-          '<div class="bar"><span class="route-title">Diagnostics</span></div>' +
-          '<p class="muted u-fs13">Run health checks on config, platforms, tokens, storage, and timers.</p>' +
-          '<div class="actions mt">' +
-            '<button class="btn sm primary" data-run="doctor" type="button">Doctor</button>' +
-            '<button class="btn sm" data-run="doctorfix" type="button">Doctor --fix</button>' +
-            '<button class="btn sm" data-run="tokens" type="button">Token health</button>' +
-          '</div>' +
-        '</section>' +
-
-        '<section class="card">' +
-          '<div class="bar"><span class="route-title">Verify &amp; Fix Drift</span></div>' +
-          '<div class="tools-fields mt">' +
-            G.field("Route scope", '<select id="m-route" name="route"></select>') +
-            '<label class="check"><input type="checkbox" id="m-fix-dry" checked> Dry run when fixing drift</label>' +
-          '</div>' +
-          '<div class="actions mt">' +
-            '<button class="btn sm" data-run="compare" type="button">Compare HEADs</button>' +
-            '<button class="btn sm" data-run="verify" type="button">Verify backup</button>' +
-            '<button class="btn sm warn" data-run="fix" type="button">Fix drift</button>' +
-          '</div>' +
-        '</section>' +
-
-        '<section class="card">' +
-          '<div class="bar"><span class="route-title">Mirror Hub Storage</span></div>' +
-          '<div class="form-grid mt">' +
-            G.field("Top N largest", '<input type="number" id="disk-top" value="10" min="0" inputmode="numeric">') +
-            G.field("GC idle days", '<input type="number" id="gc-older" value="0" min="0" inputmode="numeric">') +
-          '</div>' +
-          '<div class="u-row8 mb">' +
-            '<label class="check"><input type="checkbox" id="disk-orphans"> List orphans</label>' +
-            '<label class="check"><input type="checkbox" id="gc-agg"> Aggressive GC</label>' +
-          '</div>' +
-          '<div class="actions">' +
-            '<button class="btn sm" data-run="disk" type="button">Disk usage</button>' +
-            '<button class="btn sm" data-run="gc" type="button">Reclaim space (GC)</button>' +
-          '</div>' +
-        '</section>' +
-
-        '<section class="card">' +
-          '<div class="bar"><span class="route-title">Mirror Single Repos</span></div>' +
-          '<div class="tools-fields mt">' +
-            G.field("Repositories (comma-separated)", '<input type="text" id="mirror-repos" placeholder="e.g. gitsync,notes">') +
-            '<div class="form-grid">' +
-              G.field("From (optional)", '<select id="mirror-from"></select>') +
-              G.field("To (optional)", '<select id="mirror-to"></select>') +
+          '<div class="card-head"><h2 class="card-title">Health &amp; Login Checks</h2></div>' +
+          '<p class="muted u-fs13">Verify config, platform logins, token expiry, disk space, and timer setup.</p>' +
+          '<div class="card-foot">' +
+            '<div class="actions">' +
+              '<button class="btn sm primary" data-run="doctor" type="button">Run health check</button>' +
+              '<button class="btn sm" data-run="doctorfix" type="button">Auto-fix issues</button>' +
+              '<button class="btn sm" data-run="tokens" type="button">Check tokens</button>' +
             '</div>' +
           '</div>' +
-          '<div class="actions"><button class="btn sm primary" data-run="mirror" type="button">Mirror now</button></div>' +
         '</section>' +
 
         '<section class="card">' +
-          '<div class="bar"><span class="route-title">Restore from Hub</span></div>' +
-          '<p class="muted u-fs125">Push hub mirrors back out if a source host is lost. Always runs a dry-run preview first.</p>' +
-          '<div class="tools-fields mt">' +
-            G.field("Target platform", '<select id="restore-to"></select>') +
-            G.field("Only repos (optional)", '<input type="text" id="restore-repos" placeholder="Blank = all hub mirrors">') +
+          '<div class="card-head"><h2 class="card-title">Compare &amp; Repair Route</h2></div>' +
+          '<div class="tools-fields">' +
+            G.field("Route to check", '<select id="m-route" name="route"></select>') +
+            '<label class="check"><input type="checkbox" id="m-fix-dry" checked> Preview changes first (Dry run)</label>' +
+          '</div>' +
+          '<div class="card-foot">' +
+            '<div class="actions">' +
+              '<button class="btn sm" data-run="compare" type="button">Check sync status</button>' +
+              '<button class="btn sm" data-run="verify" type="button">Verify integrity</button>' +
+              '<button class="btn sm warn" data-run="fix" type="button">Repair out-of-sync</button>' +
+            '</div>' +
+          '</div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="card-head"><h2 class="card-title">Local Cache Storage</h2></div>' +
+          '<div class="form-grid">' +
+            G.field("Top N largest repos", '<input type="number" id="disk-top" value="10" min="0" inputmode="numeric">') +
+            G.field("Prune age (days)", '<input type="number" id="gc-older" value="0" min="0" inputmode="numeric">') +
+          '</div>' +
+          '<div class="u-row8">' +
+            '<label class="check"><input type="checkbox" id="disk-orphans"> List orphaned mirrors</label>' +
+            '<label class="check"><input type="checkbox" id="gc-agg"> Deep pack cleanup</label>' +
+          '</div>' +
+          '<div class="card-foot">' +
+            '<div class="actions">' +
+              '<button class="btn sm" data-run="disk" type="button">Check disk usage</button>' +
+              '<button class="btn sm" data-run="gc" type="button">Clean cache (GC)</button>' +
+            '</div>' +
+          '</div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="card-head"><h2 class="card-title">Sync Specific Repos</h2></div>' +
+          '<div class="tools-fields">' +
+            G.field("Repository names (comma-separated)", '<input type="text" id="mirror-repos" placeholder="e.g. gitsync,notes">') +
+            '<div class="form-grid">' +
+              G.field("Source host (optional)", '<select id="mirror-from"></select>') +
+              G.field("Target host (optional)", '<select id="mirror-to"></select>') +
+            '</div>' +
+          '</div>' +
+          '<div class="card-foot"><div class="actions"><button class="btn sm primary" data-run="mirror" type="button">Sync now</button></div></div>' +
+        '</section>' +
+
+        '<section class="card">' +
+          '<div class="card-head"><h2 class="card-title">Disaster Restore from Cache</h2></div>' +
+          '<p class="muted u-fs125">Push local cached mirrors back to a platform if your account or repos were lost. Previews first.</p>' +
+          '<div class="tools-fields">' +
+            G.field("Restore to platform", '<select id="restore-to"></select>') +
+            G.field("Only specific repos (optional)", '<input type="text" id="restore-repos" placeholder="Blank = restore all cached repos">') +
             '<div class="u-row8">' +
               '<label class="check"><input type="checkbox" id="restore-dry"> Preview only</label>' +
-              '<label class="check"><input type="checkbox" id="restore-prune"> Prune</label>' +
-              '<label class="check"><input type="checkbox" id="restore-public"> Create public</label>' +
+              '<label class="check"><input type="checkbox" id="restore-prune"> Delete extras on target</label>' +
+              '<label class="check"><input type="checkbox" id="restore-public"> Create as public</label>' +
             '</div>' +
           '</div>' +
-          '<div class="actions mt"><button class="btn sm warn" data-run="restore" type="button">Preview &amp; restore</button></div>' +
+          '<div class="card-foot"><div class="actions"><button class="btn sm warn" data-run="restore" type="button">Preview &amp; restore</button></div></div>' +
         '</section>' +
 
         '<section class="card">' +
-          '<div class="bar"><span class="route-title">Installation</span></div>' +
-          '<p class="muted u-fs13">Pull the newest release or remove the background scheduler and CLI link (config and mirrors stay).</p>' +
-          '<div class="actions mt">' +
-            '<button class="btn sm" data-run="update" type="button">Update gitsync</button>' +
-            '<button class="btn sm danger" data-run="uninstall" type="button">Uninstall…</button>' +
+          '<div class="card-head"><h2 class="card-title">App Updates &amp; Removal</h2></div>' +
+          '<p class="muted u-fs13">Update gitsync to the newest version or remove the background scheduler and CLI link.</p>' +
+          '<div class="card-foot">' +
+            '<div class="actions">' +
+              '<button class="btn sm" data-run="update" type="button">Update gitsync</button>' +
+              '<button class="btn sm danger" data-run="uninstall" type="button">Uninstall…</button>' +
+            '</div>' +
           '</div>' +
         '</section>' +
       '</div>' +
 
       '<section class="card hide mt" id="tool-out-card">' +
-        '<div class="bar"><span class="route-title" id="tool-out-title">Output</span>' +
+        '<div class="card-head"><h2 class="card-title" id="tool-out-title">Output</h2>' +
         '<span class="muted mono" id="tool-out-status"></span></div>' +
-        '<div class="viewer mt" id="tool-out" role="log" aria-live="polite" tabindex="0" aria-label="Tool output"></div>' +
+        '<div class="viewer" id="tool-out" role="log" aria-live="polite" tabindex="0" aria-label="Tool output"></div>' +
       '</section>' +
 
       '<section class="card mt">' +
-        '<div class="bar"><span class="route-title">Configuration Backup &amp; Restore</span>' +
-        '<div class="actions"><button class="btn sm" id="export-config" type="button">' + G.I.download + '<span>Export JSON</span></button></div></div>' +
-        '<p class="muted u-fs125 mt">Exports omit credentials so backups stay safe. On import, existing credentials on this host are kept.</p>' +
+        '<div class="card-head"><h2 class="card-title">Configuration Backup &amp; Restore</h2></div>' +
+        '<p class="muted u-fs125">Exports omit credentials so backups stay safe. On import, existing credentials on this host are kept.</p>' +
         '<div class="field mt">' +
           '<label for="import-file">Load export file or paste JSON below</label>' +
           '<input type="file" id="import-file" accept=".json,application/json">' +
@@ -102,9 +109,12 @@
         '<div class="field">' +
           '<textarea id="import-config" rows="5" placeholder="Paste exported JSON here…"></textarea>' +
         '</div>' +
-        '<div class="actions">' +
-          '<button class="btn sm primary" id="import-config-btn" type="button">Import config</button>' +
-          '<label class="check u-fs125"><input type="checkbox" id="import-replace"> Replace entire config</label>' +
+        '<div class="card-foot">' +
+          '<div class="actions">' +
+            '<button class="btn sm primary" id="import-config-btn" type="button">Import config</button>' +
+            '<label class="check u-fs125"><input type="checkbox" id="import-replace"> Replace entire config</label>' +
+          '</div>' +
+          '<button class="btn sm" id="export-config" type="button">' + G.I.download + '<span>Export JSON</span></button>' +
         '</div>' +
         '<div class="u-hint mt" id="import-out"></div>' +
       '</section>';

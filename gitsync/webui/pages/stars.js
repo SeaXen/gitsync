@@ -14,15 +14,15 @@
             G.field("Filter stars", '<input type="search" id="s-q" name="star_filter" autocomplete="off" placeholder="Filter starred repositories">') + "</div>" +
           '<button class="btn sm" id="s-reload" type="button">' + G.I.refresh + '<span>Re-read</span></button>' +
         "</div>" +
-        '<div id="s-list">' + G.loading("Reading starred repositories…") + "</div>" +
+        '<div id="s-list" class="toolbar-sep">' + G.loading("Reading starred repositories…") + "</div>" +
       "</section>" +
       '<section class="card hide mt" id="s-copycard">' +
-        '<div class="bar"><span class="route-title">Copy stars to</span>' +
+        '<div class="card-head"><h2 class="card-title">Copy stars to</h2>' +
         '<div class="actions">' +
           '<label class="check"><input type="checkbox" id="s-dry" name="dry_run"> Dry run</label>' +
-          '<button class="btn primary" id="s-copy" type="button">Copy stars</button>' +
+          '<button class="btn sm primary" id="s-copy" type="button">Copy stars</button>' +
         "</div></div>" +
-        '<div id="s-targets" class="mt"></div>' +
+        '<div id="s-targets"></div>' +
         '<div class="viewer mt hide" id="s-out" role="log" aria-live="polite" tabindex="0" aria-label="Star copy output"></div>' +
       "</section>";
 

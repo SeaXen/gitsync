@@ -16,12 +16,13 @@
     log: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>',
     history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l7.7-7.7a4 4 0 0 1 4-6.9z"/></svg>',
-    sync: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
-    pause: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
-    play: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><polygon points="7 4 20 12 7 20 7 4"/></svg>',
+    sync: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+    play: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
     eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
     logout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>',
-    stop: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
+    help: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.8c0 1.6-2.4 2.1-2.4 3.4M12 17h.01"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 6L9 17l-5-5"/></svg>',
     alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>',
     info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
@@ -201,6 +202,7 @@
       dlg.innerHTML =
         '<div class="modal-head">' +
           '<h1 class="modal-title" id="gs-modal-title">' + esc(title) + "</h1>" +
+          '<button class="btn sm icon ghost" id="gs-modal-x" type="button" aria-label="Close">' + I.x + "</button>" +
         "</div>" +
         '<div class="modal-body" id="gs-modal-desc">' + esc(message) + "</div>" +
         (prompt
@@ -219,8 +221,16 @@
 
       var okBtn = dlg.querySelector("#gs-modal-ok");
       var cancelBtn = dlg.querySelector("#gs-modal-cancel");
+      var xBtn = dlg.querySelector("#gs-modal-x");
       var promptEl = dlg.querySelector("#gs-modal-prompt");
       var result = false;
+
+      if (xBtn) {
+        xBtn.addEventListener("click", function () {
+          result = false;
+          dlg.close("cancel");
+        });
+      }
 
       if (cancelBtn) {
         cancelBtn.addEventListener("click", function () {
@@ -312,25 +322,79 @@
     var t = e.target;
     if (!t) return false;
     var tag = (t.tagName || "").toUpperCase();
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t.isContentEditable === true;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t.isContentEditable === true) return true;
+    return !!(t.closest && t.closest(".gs-sel"));
   }
 
   function shortcutsHelp() {
     var dlg = document.createElement("dialog");
-    dlg.className = "gs-dialog";
+    dlg.className = "gs-dialog wide";
     dlg.setAttribute("aria-labelledby", "gs-keys-title");
     dlg.setAttribute("closedby", "any");
-    var rows = SHORTCUTS.map(function (r) {
-      return "<div><span><kbd>" + esc(r[0]) + "</kbd></span><span>" + esc(r[1]) + "</span></div>";
-    }).join("");
+    var active = "guide";
+
+    function keyRows() {
+      return SHORTCUTS.map(function (r) {
+        return "<div><span><kbd>" + esc(r[0]) + "</kbd></span><span>" + esc(r[1]) + "</span></div>";
+      }).join("");
+    }
+
+    function guideHtml() {
+      if (active === "keys") {
+        return '<div class="shortcuts">' + keyRows() +
+          '</div><p class="muted u-shotnote">Shortcuts pause automatically while typing inside any input.</p>';
+      }
+      if (active === "features") {
+        var defs = [
+          ["Sync now / Dry run", "Sync now fetches source changes into the local hub cache and pushes to targets. Dry run previews what would change without modifying any remote."],
+          ["Sync & delete mode (Settings)", "Safe keeps everything; Branches & tags mirrors commits/branches; Full 1:1 also removes repos deleted from your source host."],
+          ["Repositories → Browse", "Filter/sort repos on any connected site, sync individual repos, download a ZIP snapshot from cache, or mirror any public/private repo URL."],
+          ["Repositories → Compare & Cleanup", "Checks commit alignment across sites, repairs out-of-sync repos, and lets you manually delete extra repos on targets."],
+          ["Sync & Routes", "Connect Git hosts (GitHub, GitLab, Forgejo, Gitea, Bitbucket, local folders) and link them in one-way or two-way mesh routes."],
+          ["Settings → Maintenance", "Health checks, login token inspection, local cache cleanup (GC), full disaster recovery restore from hub, and JSON config export/import."]
+        ];
+        return '<div class="guide-sec">' + defs.map(function (d) {
+          return '<div class="guide-item"><strong>' + esc(d[0]) + '</strong><span>' + esc(d[1]) + "</span></div>";
+        }).join("") + "</div>";
+      }
+      return '<div class="guide-sec">' +
+        '<div class="guide-item"><strong>1. How syncing works</strong>' +
+          '<span>Source host → Local Hub cache → Target backups. Keeping a local hub cache makes syncs fast, resumable, and lets you restore everything if a host goes down.</span></div>' +
+        '<div class="guide-item"><strong>2. Picking the right Sync &amp; delete mode</strong>' +
+          '<span><strong>Safe backup:</strong> only adds/updates branches &amp; tags (never deletes).<br>' +
+          '<strong>Branches &amp; tags only:</strong> keeps repos 1:1 on commits/branches/tags, never deletes whole repos.<br>' +
+          '<strong>Full 1:1 sync (auto-delete):</strong> also deletes repositories on backup targets after you delete them from the source.</span></div>' +
+        '<div class="guide-item"><strong>3. Forks &amp; extra repositories</strong>' +
+          '<span>Forked repos are skipped unless <strong>Mirror forked repositories</strong> is enabled in Settings. Source-account forks are never auto-deleted from targets even when skipped.</span></div>' +
+        '<div class="guide-item"><strong>4. One place to control settings</strong>' +
+          '<span>Set schedule, mode, workers, and forks once in <strong>Settings → General &amp; Schedule</strong>. Check <strong>Apply defaults to all routes</strong> so every route follows Settings cleanly.</span></div>' +
+        "</div>";
+    }
+
     dlg.innerHTML =
-      '<div class="modal-head"><h1 class="modal-title" id="gs-keys-title">Keyboard shortcuts</h1></div>' +
-      '<div class="modal-body"><div class="shortcuts">' + rows +
-      '</div><p class="muted u-shotnote">Shortcuts are ignored while typing inside a field.</p></div>' +
+      '<div class="modal-head">' +
+        '<h1 class="modal-title" id="gs-keys-title">User Guide &amp; Shortcuts</h1>' +
+        '<div class="modal-head-right">' +
+          '<div id="gs-guide-tabs"></div>' +
+          '<button class="btn sm icon ghost" id="gs-keys-x" type="button" aria-label="Close">' + I.x + "</button>" +
+        "</div>" +
+      '</div>' +
+      '<div class="modal-body" id="gs-guide-body"></div>' +
       '<div class="modal-foot"><button class="btn primary" id="gs-keys-ok" type="button" autofocus>Got it</button></div>';
     document.body.appendChild(dlg);
-    var okBtn = dlg.querySelector("#gs-keys-ok");
-    okBtn.addEventListener("click", function () { dlg.close("ok"); });
+
+    function draw() {
+      subtabs(dlg.querySelector("#gs-guide-tabs"), [
+        { id: "guide", label: "How it works", icon: "info" },
+        { id: "features", label: "Buttons & pages", icon: "tools" },
+        { id: "keys", label: "Shortcuts", icon: "settings" }
+      ], active, function (id) { active = id; draw(); });
+      dlg.querySelector("#gs-guide-body").innerHTML = guideHtml();
+    }
+    draw();
+
+    dlg.querySelector("#gs-keys-x").addEventListener("click", function () { dlg.close("cancel"); });
+    dlg.querySelector("#gs-keys-ok").addEventListener("click", function () { dlg.close("ok"); });
     dlg.addEventListener("close", function () { dlg.returnValue = ""; dlg.remove(); });
     dlg.showModal();
   }
@@ -418,27 +482,34 @@
 
   function svgSpark(vals) {
     if (!vals || !vals.length) return "";
-    var w = 320, h = 48, pad = 4;
+    var w = 360, h = 56, pad = 5;
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
     var span = (hi - lo) || 1;
-    var pts = vals.map(function (v, idx) {
+    var coords = vals.map(function (v, idx) {
       var x = vals.length === 1 ? w / 2 : pad + (idx / (vals.length - 1)) * (w - pad * 2);
       var y = h - pad - ((v - lo) / span) * (h - pad * 2);
-      return x.toFixed(1) + "," + y.toFixed(1);
-    }).join(" ");
+      return [x.toFixed(1), y.toFixed(1)];
+    });
+    var pts = coords.map(function (p) { return p[0] + "," + p[1]; }).join(" ");
+    var areaPts = (coords.length > 1)
+      ? (coords[0][0] + "," + (h - pad) + " " + pts + " " + coords[coords.length - 1][0] + "," + (h - pad))
+      : "";
     return '<div class="spark-wrap"><svg class="spark-svg" viewBox="0 0 ' + w + " " + h +
       '" preserveAspectRatio="none" role="img" aria-label="Duration trend">' +
-      '<line class="grid" x1="0" y1="' + (h / 2) + '" x2="' + w + '" y2="' + (h / 2) + '"/>' +
-      '<polyline points="' + pts + '"/></svg></div>';
+      '<line class="grid" x1="0" y1="' + (h * 0.25) + '" x2="' + w + '" y2="' + (h * 0.25) + '"/>' +
+      '<line class="grid" x1="0" y1="' + (h * 0.5) + '" x2="' + w + '" y2="' + (h * 0.5) + '"/>' +
+      '<line class="grid" x1="0" y1="' + (h * 0.75) + '" x2="' + w + '" y2="' + (h * 0.75) + '"/>' +
+      (areaPts ? '<polygon class="area" points="' + areaPts + '"/>' : "") +
+      '<polyline class="line" points="' + pts + '"/></svg></div>';
   }
 
   function tokenStateBadge(state) {
     var map = {
-      set: ["ok", "token"], oauth: ["ok", "oauth"], missing: ["warn", "no token"],
-      gh: ["ok", "gh CLI"], glab: ["ok", "glab CLI"], local: ["muted", "local"]
+      set: ["", "token"], oauth: ["", "oauth"], missing: ["warn", "no token"],
+      gh: ["", "gh CLI"], glab: ["", "glab CLI"], local: ["muted", "local"]
     };
     var m = map[state] || ["muted", state];
-    return '<span class="badge ' + m[0] + '">' + esc(m[1]) + "</span>";
+    return '<span class="badge' + (m[0] ? " " + m[0] : "") + '">' + esc(m[1]) + "</span>";
   }
 
   function stateClass(line) {
@@ -538,6 +609,306 @@
     return '<select id="' + esc(id) + '" name="' + esc(id) + '">' + opts + "</select>";
   }
 
+  // ---- custom accessible dropdowns (.gs-sel) ----
+  var _nativeValDesc = (typeof HTMLSelectElement !== "undefined")
+    ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value") : null;
+  var _nativeIdxDesc = (typeof HTMLSelectElement !== "undefined")
+    ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex") : null;
+  var _openSelectClose = null;
+  var _selectIdSeq = 0;
+
+  function enhanceSelect(sel) {
+    if (!sel || sel.nodeType !== 1 || sel.tagName !== "SELECT") return;
+    if (sel.dataset.gsSelect === "1" || sel.multiple || Number(sel.size) > 1) return;
+    if (sel.closest(".gs-sel")) return;
+    sel.dataset.gsSelect = "1";
+
+    var wrap = document.createElement("div");
+    wrap.className = "gs-sel";
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+
+    sel.classList.add("gs-sel-native");
+    sel.tabIndex = -1;
+    sel.setAttribute("aria-hidden", "true");
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "gs-sel-btn";
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    var valSpan = document.createElement("span");
+    valSpan.className = "gs-sel-val";
+    var chev = el('<svg class="gs-sel-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6"/></svg>');
+    btn.appendChild(valSpan);
+    btn.appendChild(chev);
+    wrap.appendChild(btn);
+
+    var listId = "gs-lb-" + (++_selectIdSeq);
+    var lbl = null;
+    if (sel.id) {
+      var labels = document.querySelectorAll("label[for]");
+      for (var i = 0; i < labels.length; i++) {
+        if (labels[i].getAttribute("for") === sel.id) { lbl = labels[i]; break; }
+      }
+    }
+    if (lbl) {
+      if (!lbl.id) lbl.id = sel.id + "-lbl";
+      btn.setAttribute("aria-labelledby", lbl.id);
+      lbl.addEventListener("click", function (e) {
+        e.preventDefault();
+        btn.focus();
+        if (!btn.disabled) toggle();
+      });
+    } else if (sel.getAttribute("aria-label")) {
+      btn.setAttribute("aria-label", sel.getAttribute("aria-label"));
+    } else if (sel.name) {
+      btn.setAttribute("aria-label", sel.name);
+    }
+
+    var menu = null;
+    var activeIdx = -1;
+    var typeBuf = "";
+    var typeTimer = null;
+
+    function syncLabel() {
+      var opt = sel.options[sel.selectedIndex] || sel.options[0];
+      valSpan.textContent = opt ? opt.textContent : "—";
+      btn.disabled = !!sel.disabled;
+    }
+
+    if (_nativeValDesc && _nativeValDesc.set && _nativeValDesc.get) {
+      try {
+        Object.defineProperty(sel, "value", {
+          configurable: true,
+          get: function () { return _nativeValDesc.get.call(this); },
+          set: function (v) { _nativeValDesc.set.call(this, v); syncLabel(); }
+        });
+      } catch (e) {}
+    }
+    if (_nativeIdxDesc && _nativeIdxDesc.set && _nativeIdxDesc.get) {
+      try {
+        Object.defineProperty(sel, "selectedIndex", {
+          configurable: true,
+          get: function () { return _nativeIdxDesc.get.call(this); },
+          set: function (v) { _nativeIdxDesc.set.call(this, v); syncLabel(); }
+        });
+      } catch (e) {}
+    }
+
+    var mo = new MutationObserver(function () {
+      syncLabel();
+      if (menu) buildOptions();
+    });
+    mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    sel.addEventListener("change", syncLabel);
+    syncLabel();
+
+    function optButtons() {
+      return menu ? Array.prototype.slice.call(menu.querySelectorAll(".gs-sel-opt")) : [];
+    }
+
+    function setActive(idx) {
+      var btns = optButtons();
+      btns.forEach(function (b, j) { b.classList.toggle("active", j === idx); });
+      activeIdx = idx;
+      if (idx >= 0 && btns[idx]) {
+        btns[idx].scrollIntoView({ block: "nearest" });
+        btn.setAttribute("aria-activedescendant", btns[idx].id);
+      } else {
+        btn.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function pickOption(idx) {
+      var opt = sel.options[idx];
+      if (!opt || opt.disabled) return;
+      var changed = sel.selectedIndex !== idx;
+      if (_nativeValDesc && _nativeValDesc.set) _nativeValDesc.set.call(sel, opt.value);
+      else sel.value = opt.value;
+      syncLabel();
+      close(true);
+      if (changed) sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    function buildOptions() {
+      if (!menu) return;
+      menu.innerHTML = "";
+      var selIdx = sel.selectedIndex;
+      Array.prototype.forEach.call(sel.options, function (opt, idx) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.id = listId + "-o" + idx;
+        b.className = "gs-sel-opt";
+        b.setAttribute("role", "option");
+        b.setAttribute("aria-selected", idx === selIdx ? "true" : "false");
+        b.disabled = !!opt.disabled;
+        b.innerHTML = '<span class="gs-sel-opt-label">' + esc(opt.textContent) + "</span>" +
+          '<svg class="gs-sel-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>';
+        b.addEventListener("mouseenter", function () { if (!b.disabled) setActive(idx); });
+        b.addEventListener("click", function (e) { e.stopPropagation(); pickOption(idx); });
+        menu.appendChild(b);
+      });
+      setActive(selIdx >= 0 ? selIdx : 0);
+    }
+
+    function positionMenu() {
+      if (!menu) return;
+      var r = btn.getBoundingClientRect();
+      var vw = window.innerWidth, vh = window.innerHeight;
+      var spaceBelow = vh - r.bottom - 8;
+      var spaceAbove = r.top - 8;
+      var openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+      var avail = openUp ? spaceAbove : spaceBelow;
+      var maxH = Math.max(120, Math.min(280, avail));
+      var minW = Math.max(r.width, 140);
+      var maxW = Math.min(360, vw - 16);
+      menu.style.minWidth = Math.min(minW, maxW) + "px";
+      menu.style.maxWidth = maxW + "px";
+      menu.style.maxHeight = maxH + "px";
+      var mw = menu.offsetWidth || minW;
+      var left = Math.min(Math.max(8, r.left), Math.max(8, vw - mw - 8));
+      menu.style.left = left + "px";
+      if (openUp) {
+        menu.style.top = "auto";
+        menu.style.bottom = (vh - r.top + 4) + "px";
+      } else {
+        menu.style.bottom = "auto";
+        menu.style.top = (r.bottom + 4) + "px";
+      }
+    }
+
+    function onDocDown(e) {
+      if (!menu) return;
+      if (wrap.contains(e.target) || menu.contains(e.target)) return;
+      close(false);
+    }
+    function onWinChange(e) {
+      if (e && e.target === menu) return;
+      close(false);
+    }
+
+    function open(initialMove) {
+      if (btn.disabled) return;
+      if (_openSelectClose && _openSelectClose !== close) _openSelectClose(false);
+      menu = document.createElement("div");
+      menu.id = listId;
+      menu.className = "gs-sel-menu";
+      menu.setAttribute("role", "listbox");
+      if (lbl && lbl.id) menu.setAttribute("aria-labelledby", lbl.id);
+      else if (btn.getAttribute("aria-label")) menu.setAttribute("aria-label", btn.getAttribute("aria-label"));
+      var host = sel.closest("dialog") || document.body;
+      host.appendChild(menu);
+      buildOptions();
+      positionMenu();
+      btn.setAttribute("aria-expanded", "true");
+      btn.setAttribute("aria-controls", listId);
+      _openSelectClose = close;
+      if (initialMove) moveActive(initialMove);
+      document.addEventListener("pointerdown", onDocDown, true);
+      window.addEventListener("resize", onWinChange);
+      window.addEventListener("scroll", onWinChange, true);
+    }
+
+    function close(restoreFocus) {
+      if (!menu) return;
+      menu.remove();
+      menu = null;
+      btn.setAttribute("aria-expanded", "false");
+      btn.removeAttribute("aria-controls");
+      btn.removeAttribute("aria-activedescendant");
+      if (_openSelectClose === close) _openSelectClose = null;
+      document.removeEventListener("pointerdown", onDocDown, true);
+      window.removeEventListener("resize", onWinChange);
+      window.removeEventListener("scroll", onWinChange, true);
+      if (restoreFocus) btn.focus();
+    }
+
+    function toggle() {
+      if (menu) close(true);
+      else open(0);
+    }
+
+    function moveActive(delta) {
+      var btns = optButtons();
+      if (!btns.length) return;
+      var idx = activeIdx < 0 ? 0 : activeIdx;
+      for (var step = 0; step < btns.length; step++) {
+        idx = (idx + delta + btns.length) % btns.length;
+        if (!btns[idx].disabled) { setActive(idx); return; }
+      }
+    }
+
+    btn.addEventListener("click", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggle();
+    });
+
+    btn.addEventListener("keydown", function (e) {
+      var k = e.key;
+      if (k === "ArrowDown" || k === "Down") {
+        e.preventDefault();
+        if (!menu) open(0);
+        else moveActive(1);
+      } else if (k === "ArrowUp" || k === "Up") {
+        e.preventDefault();
+        if (!menu) open(0);
+        else moveActive(-1);
+      } else if (k === "Home" && menu) {
+        e.preventDefault();
+        setActive(0);
+      } else if (k === "End" && menu) {
+        e.preventDefault();
+        setActive(Math.max(0, sel.options.length - 1));
+      } else if (k === "Enter" || k === " ") {
+        e.preventDefault();
+        if (!menu) open(0);
+        else if (activeIdx >= 0) pickOption(activeIdx);
+      } else if (k === "Escape" && menu) {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+      } else if (k === "Tab" && menu) {
+        close(false);
+      } else if (k.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        typeBuf += k.toLowerCase();
+        clearTimeout(typeTimer);
+        typeTimer = setTimeout(function () { typeBuf = ""; }, 500);
+        for (var j = 0; j < sel.options.length; j++) {
+          if (!sel.options[j].disabled && sel.options[j].textContent.trim().toLowerCase().indexOf(typeBuf) === 0) {
+            if (menu) setActive(j);
+            else pickOption(j);
+            break;
+          }
+        }
+      }
+    });
+  }
+
+  function enhanceSelects(root) {
+    var scope = root || document;
+    if (!scope || !scope.querySelectorAll) return;
+    scope.querySelectorAll("select").forEach(enhanceSelect);
+  }
+
+  function watchSelects() {
+    if (typeof MutationObserver === "undefined" || document.body.dataset.gsSelObs) return;
+    document.body.dataset.gsSelObs = "1";
+    var obs = new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var nodes = muts[i].addedNodes;
+        for (var j = 0; j < nodes.length; j++) {
+          var n = nodes[j];
+          if (n.nodeType !== 1) continue;
+          if (n.tagName === "SELECT") enhanceSelect(n);
+          else if (n.querySelectorAll) enhanceSelects(n);
+        }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+  }
+
   function loading(msg) {
     return '<div class="skel-card" role="status" aria-busy="true">' +
       '<div class="skel title"></div><div class="skel skel-row w80"></div>' +
@@ -558,7 +929,7 @@
 
   function collapsible(card, key) {
     if (!card) return;
-    var label = card.querySelector(".label");
+    var label = card.querySelector(".card-head-actions") || card.querySelector(".label");
     if (!label) return;
     var btn = el('<button class="min" type="button" aria-expanded="true"></button>');
     label.appendChild(btn);
@@ -655,9 +1026,7 @@
       return '<a class="nav' + (on ? " on" : "") + '" href="' + n.href + '"' +
         (on ? ' aria-current="page"' : "") + ">" +
         I[n.icon] + "<span>" + esc(n.label) + "</span></a>";
-    }).join("") +
-    '<button class="nav mobile-logout u-linkbtn" id="side-logout" type="button" title="Sign out" aria-label="Sign out">' +
-      I.logout + "<span>Sign out</span></button>";
+    }).join("");
     var app = document.getElementById("app");
     app.innerHTML =
       '<a class="skip" href="#main">Skip to content</a>' +
@@ -685,7 +1054,7 @@
             I.eye + "<span>Dry run</span></button>" +
           '<button class="btn sm primary" id="top-sync" title="Sync now" aria-label="Sync now">' +
             I.sync + "<span>Sync now</span></button>" +
-          '<button class="btn sm icon" id="top-help" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>' +
+          '<button class="btn sm icon" id="top-help" title="User guide &amp; shortcuts (?)" aria-label="User guide and keyboard shortcuts">' + I.help + "</button>" +
           '<button class="btn sm icon" id="top-theme" title="Theme: Auto (click to change)" aria-label="Change colour theme">' +
             I.theme + "</button>" +
           '<button class="btn sm icon" id="top-logout" title="Sign out" aria-label="Sign out">' +
@@ -697,8 +1066,6 @@
       "</div></div>";
 
     document.getElementById("logout").addEventListener("click", doLogout);
-    var sideLogout = document.getElementById("side-logout");
-    if (sideLogout) sideLogout.addEventListener("click", doLogout);
     document.getElementById("top-logout").addEventListener("click", doLogout);
     var themeBtn = document.getElementById("top-theme");
     if (themeBtn) themeBtn.addEventListener("click", cycleTheme);
@@ -866,7 +1233,7 @@
     bytes: bytes, ago: ago, agoIso: agoIso, formatDate: formatDate, pct: pct,
     svgSpark: svgSpark, tokenStateBadge: tokenStateBadge, stateClass: stateClass,
     sse: sse, watchJob: watchJob, showLogin: showLogin, renderShell: renderShell,
-    el: el, bar: bar, subtabs: subtabs, field: field, select: select, loading: loading,
+    el: el, bar: bar, subtabs: subtabs, field: field, select: select, enhanceSelects: enhanceSelects, loading: loading,
     emptyState: emptyState, errorBox: errorBox, startSync: startSync, onSync: onSync,
     refreshStatus: refreshStatus, getStatus: getStatus, collapsible: collapsible,
     theme: themeMode, setTheme: setTheme, cycleTheme: cycleTheme,
@@ -876,12 +1243,13 @@
   };
 
   document.addEventListener("DOMContentLoaded", function () {
+    watchSelects();
     var page = document.body.dataset.page || "dashboard";
     checkSession().then(function (authed) {
       if (!authed) { showLogin(); return; }
       var main = renderShell(page);
       var fn = pages[page];
-      if (fn) { fn(main); } else { main.innerHTML = errorBox("No such page"); }
+      if (fn) { fn(main); enhanceSelects(main); } else { main.innerHTML = errorBox("No such page"); }
     });
   });
 })();

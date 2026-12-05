@@ -6833,6 +6833,49 @@ class TestWebUIAndTUIEnhancements(unittest.TestCase):
         sched_card2 = next(c for c in cards2 if c[0] == "SCHEDULE")
         self.assertEqual(sched_card2[1], "every 6h")
 
+    def test_auto_prune_inherit_and_sync_execution(self):
+        cfg = {
+            "settings": {"mode": "full", "auto_prune": True},
+            "routes": [
+                {"name": "r1", "source": "src", "targets": ["dst"]},
+                {"name": "r2", "source": "src", "targets": ["dst"], "auto_prune": False},
+            ],
+        }
+        self.assertTrue(C.route_auto_prune(cfg, cfg["routes"][0]))
+        self.assertFalse(C.route_auto_prune(cfg, cfg["routes"][1]))
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, "src")
+            dst_dir = os.path.join(td, "dst")
+            hub_dir = os.path.join(td, "mirrors")
+            os.makedirs(src_dir); os.makedirs(dst_dir); os.makedirs(hub_dir)
+            subprocess.check_call(["git", "init", "--bare", "-q", os.path.join(src_dir, "keep.git")])
+            subprocess.check_call(["git", "init", "--bare", "-q", os.path.join(dst_dir, "stale.git")])
+            local_cfg = {
+                "platforms": {
+                    "src": {"type": "local", "enabled": True, "path": src_dir},
+                    "dst": {"type": "local", "enabled": True, "path": dst_dir},
+                },
+                "routes": [{
+                    "name": "r", "source": "src", "targets": ["dst"],
+                    "mode": "full", "auto_prune": True, "prune_repos": ["dst"],
+                }],
+                "settings": {"workers": 1, "mode": "full", "auto_prune": True},
+            }
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            try:
+                C.CONFIG_DIR = td
+                C.CONFIG_FILE = os.path.join(td, "config.json")
+                C.DATA_DIR = td
+                C.MIRROR_DIR = hub_dir
+                from gitsync import sync as _sync
+                C.save_config(local_cfg)
+                _sync.run_sync(local_cfg, dry_run=False)
+                self.assertTrue(os.path.isdir(os.path.join(dst_dir, "keep.git")))
+                self.assertFalse(os.path.isdir(os.path.join(dst_dir, "stale.git")))
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
 
 if __name__ == '__main__':
     unittest.main()

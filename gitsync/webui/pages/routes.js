@@ -69,40 +69,49 @@
     });
 
     function chips(r) {
-      var c = [];
-      c.push('<span class="chip">' + (r.direction === "mesh" ? "two-way mesh" : "one-way") + "</span>");
       var mode = r.effective_mode || r.mode || "safe";
-      c.push('<span class="chip ' + (mode === "full" ? "warn" : "") + '">' +
-        G.esc(mode) + (r.mode ? "" : " (inherited)") + "</span>");
-      c.push('<span class="chip">' + G.esc(r.effective_schedule) + "</span>");
+      var ap = !!r.effective_auto_prune;
+      var modeLabel = (mode === "full" && ap) ? "Full 1:1" : (mode === "full" ? "Branches & tags" : "Safe");
+      var sched = String(r.effective_schedule || "off");
+      var schedLabel = /^every\s/i.test(sched)
+        ? (sched.charAt(0).toUpperCase() + sched.slice(1))
+        : ("Schedule: " + sched);
+      var parts = [
+        r.direction === "mesh" ? "Two-way mesh" : "One-way",
+        modeLabel + (r.mode ? "" : " (Settings)"),
+        schedLabel
+      ];
+      var html = '<span class="muted u-fs12">' + G.esc(parts.join(" · ")) + "</span>";
       if (r.direction === "mesh" && r.mesh_conflict) {
-        c.push('<span class="chip">conflict: ' + G.esc(r.mesh_conflict) + "</span>");
+        html += '<span class="chip">conflict: ' + G.esc(r.mesh_conflict) + "</span>";
       }
       if (r.last_result && r.last_result.status) {
         var st = r.last_result.status;
         var cls = st === "ok" ? "ok" : (st === "partial" ? "warn" : "bad");
         var title = "Last run: " + st + " (" + (r.last_result.ok || 0) + " ok, " + (r.last_result.failed || 0) + " failed)";
-        c.push('<span class="chip ' + cls + '" title="' + G.esc(title) + '">last: ' + G.esc(st) + "</span>");
+        html += '<span class="chip ' + cls + '" title="' + G.esc(title) + '">last: ' + G.esc(st) + "</span>";
       }
-      if (!r.enabled) c.push('<span class="chip paused">paused</span>');
-      return c.join("");
+      if (!r.enabled) html += '<span class="chip paused">paused</span>';
+      return html;
     }
 
     function flow(r) {
       if (r.direction === "mesh") {
         var peers = [r.source].concat(r.targets).map(function (n) {
           var paused = r.paused_targets.indexOf(n) >= 0;
-          return '<span class="chip' + (paused ? " paused" : "") + '">' + G.esc(n) +
-            (paused ? " (paused)" : "") + "</span>";
+          return paused
+            ? '<span class="chip paused">' + G.esc(n) + " (paused)</span>"
+            : '<span class="mono">' + G.esc(n) + "</span>";
         });
-        return '<div class="flow mono">' + peers.join(" ⇄ ") + "</div>";
+        return '<div class="flow">' + peers.join('<span class="muted">⇄</span>') + "</div>";
       }
       var tchips = r.targets.map(function (t) {
         var paused = r.paused_targets.indexOf(t) >= 0;
-        return '<span class="chip' + (paused ? " paused" : "") + '">' + G.esc(t) +
-          (paused ? " (paused)" : "") + "</span>";
-      }).join("");
-      return '<div class="flow mono"><span class="chip">' + G.esc(r.source) +
+        return paused
+          ? '<span class="chip paused">' + G.esc(t) + " (paused)</span>"
+          : '<span class="mono">' + G.esc(t) + "</span>";
+      }).join('<span class="muted">,</span>');
+      return '<div class="flow"><span class="mono">' + G.esc(r.source) +
         '</span><span class="muted">→</span>' + tchips + "</div>";
     }
 
@@ -114,7 +123,7 @@
         '<div class="bar">' +
           '<div class="u-row8"><span class="route-title">' + G.esc(r.name) + "</span>" + chips(r) + "</div>" +
           '<div class="actions u-row6">' +
-            '<button class="btn sm primary" type="button" data-a="run" data-n="' + G.esc(r.name) + '">Run</button>' +
+            '<button class="btn sm" type="button" data-a="run" data-n="' + G.esc(r.name) + '">' + G.I.play + '<span>Run</span></button>' +
             '<button class="btn sm" type="button" data-a="dry" data-n="' + G.esc(r.name) + '">Dry run</button>' +
             '<button class="btn sm" type="button" data-a="manage" data-n="' + G.esc(r.name) + '">Targets</button>' +
             '<button class="btn sm" type="button" data-a="edit" data-n="' + G.esc(r.name) + '">Edit</button>' +
@@ -140,7 +149,7 @@
       G.api("GET", "/api/routes").then(function (d) {
         state.routes = d.routes || [];
         var sub = document.getElementById("rt-sub");
-        if (sub) sub.textContent = state.routes.length + " route(s)";
+        if (sub) sub.textContent = state.routes.length + " route" + (state.routes.length === 1 ? "" : "s");
         renderRoutes();
       }).catch(function (e) {
         host.querySelector("#routes-host").innerHTML = G.errorBox(e);
@@ -186,14 +195,14 @@
       var panel = panelFor(name);
       if (a === "run" || a === "dry") {
         runRoute(name, a === "dry");
-      } else if (a === "manage") {
-        var open = panel.dataset.open === "1";
+      } else if (a === "manage" || a === "edit") {
+        var same = panel.dataset.open === a;
         closePanels();
-        if (!open) { panel.dataset.open = "1"; renderManage(panel, r); }
-      } else if (a === "edit") {
-        var open2 = panel.dataset.open === "1";
-        closePanels();
-        if (!open2) { panel.dataset.open = "1"; renderEdit(panel, r); }
+        if (!same) {
+          panel.dataset.open = a;
+          if (a === "manage") renderManage(panel, r);
+          else renderEdit(panel, r);
+        }
       } else if (a === "del") {
         G.modalConfirm({
           title: "Remove route",
@@ -247,34 +256,43 @@
         ? G.field("Selection file", '<input type="text" value="' + G.esc(r.include_file) + '" readonly>',
             "Editing Include globs replaces this selection file")
         : "";
+      var modeVal = !r.mode && r.auto_prune === undefined ? "inherit"
+        : (r.mode === "full" && (r.auto_prune || (r.auto_prune === undefined && r.effective_auto_prune))) ? "full_prune"
+        : (r.mode || (r.auto_prune ? "full_prune" : "inherit"));
       var f = fileNote +
-        '<div class="field"><label>Targets</label><div class="u-col6">' + (targetBoxes || '<span class="muted">No other platforms</span>') + "</div></div>" +
-        G.field("Include globs", '<input type="text" id="e-inc" name="include" placeholder="Blank = all repos" value="' +
-          G.esc(origInc) + '">', '<button type="button" class="linkbtn u-fs12" id="e-pick-repos">Pick from source repositories…</button>') +
-        G.field("Exclude globs", '<input type="text" id="e-exc" name="exclude" placeholder="Comma-separated globs" value="' +
+        '<div class="field"><label>Backup targets</label><div class="u-col6">' + (targetBoxes || '<span class="muted">No other platforms</span>') + "</div></div>" +
+        '<div class="field"><label for="e-inc">Only sync repos matching</label>' +
+          '<input type="text" id="e-inc" name="include" placeholder="Blank = sync all (e.g. app-*, notes)" value="' + G.esc(origInc) + '">' +
+          '<div class="hint"><button type="button" class="linkbtn u-fs12" id="e-pick-repos">Pick from source repositories…</button></div></div>' +
+        G.field("Skip repos matching", '<input type="text" id="e-exc" name="exclude" placeholder="Comma-separated patterns" value="' +
           G.esc(origExc) + '">') +
-        G.field("Mirror mode", G.select("e-mode", r.mode || "inherit", ["inherit", "full", "safe"])) +
-        G.field("Schedule", G.select("e-schedule", r.schedule || "inherit", SCHED)) +
-        G.field("Workers", G.select("e-workers", r.workers || "inherit", ["inherit", "1", "2", "4", "8"])) +
+        G.field("Sync & delete mode (override)", G.select("e-mode", modeVal, [
+          { v: "inherit", l: "Follow Settings (recommended)" },
+          { v: "safe", l: "Safe backup (never deletes)" },
+          { v: "full", l: "Branches & tags (keeps repos)" },
+          { v: "full_prune", l: "Full 1:1 (deletes removed repos too)" }
+        ]), "Leave on Follow Settings to manage all routes from Settings") +
+        G.field("Schedule (override)", G.select("e-schedule", r.schedule || "inherit", SCHED)) +
+        G.field("Parallel workers (override)", G.select("e-workers", r.workers || "inherit", ["inherit", "1", "2", "4", "8"])) +
         (r.direction === "mesh"
-          ? G.field("Mesh conflicts", G.select("e-conflict", r.mesh_conflict || "inherit", ["inherit", "newest", "skip"]))
+          ? G.field("Two-way conflicts", G.select("e-conflict", r.mesh_conflict || "inherit", ["inherit", "newest", "skip"]))
           : "") +
-        G.field("Notify on", G.select("e-notify", r.notify_on || "inherit",
+        G.field("Notifications (override)", G.select("e-notify", r.notify_on || "inherit",
           ["inherit", "failure", "success", "always", "never"])) +
-        G.field("Forked repos", G.select("e-forks",
+        G.field("Forked repos (override)", G.select("e-forks",
           r.include_forks === null || r.include_forks === undefined ? "inherit" : (r.include_forks ? "include" : "skip"),
           ["inherit", "include", "skip"])) +
-        '<div class="field"><label>Skip options</label><div class="u-col6">' +
+        '<div class="field"><label>Skip filters</label><div class="u-col6">' +
           '<label class="check"><input type="checkbox" id="e-archived"' + (r.skip_archived === false ? "" : " checked") + "> Skip archived repos</label>" +
           '<label class="check"><input type="checkbox" id="e-empty"' + (r.skip_empty ? " checked" : "") + "> Skip empty repos</label>" +
         "</div></div>" +
-        '<div class="field"><label>Allow extra-repo deletion (full mode)</label><div class="u-col6">' +
+        '<div class="field"><label>Allow deleting extra repos on target</label><div class="u-col6">' +
           r.targets.map(function (t) {
             var on = (r.prune_repos || []).indexOf(t) >= 0;
             return '<label class="check"><input type="checkbox" name="prune_repos" value="' +
               G.esc(t) + '"' + (on ? " checked" : "") + "> " + G.esc(t) + "</label>";
           }).join("") +
-        '</div><div class="hint">Permits deleting extra target repos from Repositories → Compare &amp; Cleanup.</div></div>';
+        '</div><div class="hint">Allows Full 1:1 mode or Compare &amp; Cleanup to delete repos missing from source.</div></div>';
 
       panel.innerHTML =
         '<div class="mt u-topline u-pt12">' +
@@ -314,9 +332,11 @@
 
       panel.querySelector("#e-save").addEventListener("click", function () {
         var tgts = Array.prototype.slice.call(panel.querySelectorAll("input[name=e_targets]:checked")).map(function (c) { return c.value; });
+        var mv = panel.querySelector("#e-mode").value;
         var body = {
           workers: panel.querySelector("#e-workers").value,
-          mode: panel.querySelector("#e-mode").value,
+          mode: mv === "full_prune" ? "full" : mv,
+          auto_prune: mv === "inherit" ? "inherit" : (mv === "full_prune"),
           schedule: panel.querySelector("#e-schedule").value
         };
         if (tgts.length) body.targets = tgts;
@@ -370,12 +390,17 @@
           { v: "mesh", l: "Two-way mesh (peers sync both ways)" }
         ])) +
         G.field("Source", G.select("a-src", names[0], names)) +
-        '<div class="field"><label>Targets</label><div class="u-col6">' + tchecks + "</div></div>" +
-        G.field("Mirror mode", G.select("a-mode", "inherit", ["inherit", "safe", "full"])) +
+        '<div class="field"><label>Backup targets</label><div class="u-col6">' + tchecks + "</div></div>" +
+        G.field("Sync & delete mode", G.select("a-mode", "inherit", [
+          { v: "inherit", l: "Follow Settings (recommended)" },
+          { v: "safe", l: "Safe backup (never deletes)" },
+          { v: "full", l: "Branches & tags (keeps repos)" },
+          { v: "full_prune", l: "Full 1:1 (deletes removed repos too)" }
+        ])) +
         G.field("Schedule", G.select("a-sched", "inherit", SCHED)) +
-        G.field("Workers", G.select("a-workers", "inherit", ["inherit", "1", "2", "4", "8"])) +
+        G.field("Parallel workers", G.select("a-workers", "inherit", ["inherit", "1", "2", "4", "8"])) +
         '<div id="a-conflict-wrap" class="hide">' +
-          G.field("Mesh conflicts", G.select("a-conflict", "inherit", ["inherit", "newest", "skip"])) +
+          G.field("Two-way conflicts", G.select("a-conflict", "inherit", ["inherit", "newest", "skip"])) +
         "</div>";
       aHost.innerHTML =
         '<section class="card mb"><div class="bar"><span class="route-title">Add route</span>' +
@@ -404,11 +429,13 @@
         .filter(function (t) { return t !== source; });
       if (!name) { G.toast("Route needs a name", "warn"); return Promise.resolve(); }
       if (!targets.length) { G.toast("Pick at least one target different from the source", "warn"); return Promise.resolve(); }
+      var mv = host.querySelector("#a-mode").value;
       var body = {
         name: name, source: source, targets: targets,
         direction: host.querySelector("#a-dir").value,
         workers: host.querySelector("#a-workers").value,
-        mode: host.querySelector("#a-mode").value,
+        mode: mv === "full_prune" ? "full" : mv,
+        auto_prune: mv === "inherit" ? "inherit" : (mv === "full_prune"),
         mesh_conflict: host.querySelector("#a-conflict").value,
         schedule: host.querySelector("#a-sched").value
       };

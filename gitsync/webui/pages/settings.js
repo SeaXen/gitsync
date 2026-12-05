@@ -44,32 +44,30 @@
     function renderGeneral(host) {
       host.innerHTML =
         '<section class="card">' +
-          '<div class="bar">' +
-            '<div><span class="route-title">Sync options &amp; schedule ' +
-              '<span class="chip warn hide u-fs11" id="settings-dirty">Unsaved changes</span></span>' +
-              '<div class="muted sub" id="sched-status">Loading…</div></div>' +
+          '<div class="card-head">' +
+            '<div><h2 class="card-title">Sync options &amp; schedule ' +
+              '<span class="chip warn hide u-fs11" id="settings-dirty">Unsaved changes</span></h2>' +
+              '<div class="muted u-fs12 u-mt2" id="sched-status">Loading…</div></div>' +
             '<div class="actions">' +
               '<button class="btn sm" id="install-sched" type="button">Reinstall timer</button>' +
               '<button class="btn sm primary" id="save-settings" type="button">Save &amp; apply</button>' +
             '</div>' +
           '</div>' +
-          '<div class="form-grid-3 mt" id="settings-form">' + G.loading() + '</div>' +
+          '<div class="form-grid-3" id="settings-form">' + G.loading() + '</div>' +
         '</section>' +
         '<div class="split-2">' +
           '<section class="card">' +
-            '<div class="bar"><span class="route-title">Appearance</span></div>' +
-            '<div class="mt">' +
-              f("Web UI theme",
-                G.select("s-apptheme", G.theme(), [
-                  { v: "auto", l: "Auto — follow system" },
-                  { v: "light", l: "Light" },
-                  { v: "dark", l: "Dark" }
-                ]),
-                "Saved in this browser only") +
-            '</div>' +
+            '<div class="card-head"><h2 class="card-title">Appearance</h2></div>' +
+            f("Web UI theme",
+              G.select("s-apptheme", G.theme(), [
+                { v: "auto", l: "Auto — follow system" },
+                { v: "light", l: "Light" },
+                { v: "dark", l: "Dark" }
+              ]),
+              "Saved in this browser only") +
           '</section>' +
-          '<section class="card"><div class="bar"><span class="route-title">Data paths</span></div>' +
-            '<div class="mono muted mt u-lh19 u-fs12" id="paths">Loading…</div>' +
+          '<section class="card"><div class="card-head"><h2 class="card-title">Data paths</h2></div>' +
+            '<dl class="kv" id="paths"><dt>status</dt><dd>Loading…</dd></dl>' +
           '</section>' +
         '</div>';
 
@@ -86,61 +84,102 @@
     }
 
     function loadGeneral(host) {
-      return G.api("GET", "/api/settings").then(function (d) {
+      return Promise.all([
+        G.api("GET", "/api/settings"),
+        G.api("GET", "/api/routes").catch(function () { return { routes: [] }; })
+      ]).then(function (res) {
+        var d = res[0], routes = (res[1] && res[1].routes) || [];
         S = d.settings;
+        var curModeVal = (S.mode === "full" && S.auto_prune) ? "full_prune" : (S.mode || "safe");
+        var overrides = routes.filter(function (r) {
+          return r.mode || r.schedule || r.workers || r.mesh_conflict || r.auto_prune !== null && r.auto_prune !== undefined || r.include_forks !== null && r.include_forks !== undefined;
+        }).map(function (r) { return r.name; });
         var scheduleOpts = Object.keys(S.schedules || {}).map(function (k) {
           return { v: k, l: S.schedules[k] };
         });
         var formEl = host.querySelector("#settings-form");
         if (!formEl) return;
         formEl.innerHTML =
+          '<div class="form-section-title">Schedule &amp; sync behavior</div>' +
           f("Schedule", G.select("s-schedule", S.schedule, scheduleOpts),
-            "Saving applies this frequency to your background timer") +
-          f("Mirror mode", G.select("s-mode", S.mode, [
-            { v: "safe", l: "Safe (never deletes)" },
-            { v: "full", l: "Full (exact mirror, prunes refs)" }
-          ])) +
-          f("Parallel workers", G.select("s-workers", S.workers, [1, 2, 4, 8]), "Repositories synced in parallel") +
-          f("Mesh conflicts", G.select("s-conflict", S.mesh_conflict, [
-            { v: "skip", l: "Skip & report" },
+            "How often automatic background sync runs") +
+          f("Sync & delete mode", G.select("s-mode", curModeVal, [
+            { v: "safe", l: "Safe backup (never deletes)" },
+            { v: "full", l: "Branches & tags (keeps whole repos)" },
+            { v: "full_prune", l: "Full 1:1 (deletes removed repos too)" }
+          ]), curModeVal === "full_prune" ? "Auto-deletes repos missing from source on targets" : "Controls what gets overwritten or deleted on targets") +
+          f("Two-way conflicts", G.select("s-conflict", S.mesh_conflict, [
+            { v: "skip", l: "Skip & report (safe)" },
             { v: "newest", l: "Newest commit wins" }
-          ])) +
-          f("Pause between repos (sec)", G.select("s-pace", S.pace || 0, [0, 1, 2, 5, 10]),
-            "Slows sync down to spare disk or thermals") +
+          ]), "Only applies when using a two-way mesh route") +
+          f("Parallel workers", G.select("s-workers", S.workers, [1, 2, 4, 8]), "How many repos sync at the same time") +
+          f("Delay between repos (sec)", G.select("s-pace", S.pace || 0, [0, 1, 2, 5, 10]),
+            "Pause between repos to reduce disk, network, or CPU load") +
           f("Minimum free disk", G.select("s-minfree", S.min_free_gb === undefined ? 0.5 : S.min_free_gb,
             [{ v: 0, l: "No guard" }, { v: 0.25, l: "250 MB" }, { v: 0.5, l: "500 MB" },
              { v: 1, l: "1 GB" }, { v: 2, l: "2 GB" }, { v: 5, l: "5 GB" }, { v: 10, l: "10 GB" }]),
-            "Refuses sync when free space is below threshold") +
-          f("Token warning (days)", G.select("s-warn", S.token_warn_days || 30, [7, 14, 30, 60, 90])) +
-          f("TUI theme", G.select("s-theme", S.theme, (S.themes || [])), "Colours the terminal TUI") +
-          f("Before sync hook", '<input type="text" id="s-hookpre" spellcheck="false" placeholder="/path/to/pre-sync" value="' +
-            G.esc((S.hooks && S.hooks.pre) || "") + '">', "Command without shell; non-zero exit aborts sync") +
-          f("After sync hook", '<input type="text" id="s-hookpost" spellcheck="false" placeholder="/path/to/post-sync" value="' +
-            G.esc((S.hooks && S.hooks.post) || "") + '">', "Receives GITSYNC_OK / FAILED / PARTIAL / ELAPSED") +
+            "Stops sync before filling your disk") +
+          '<div class="form-section-title">Tokens, security &amp; TUI</div>' +
+          f("Token expiry warning", G.select("s-warn", S.token_warn_days || 30, [7, 14, 30, 60, 90]), "Warn this many days before a token expires") +
+          f("TUI theme", G.select("s-theme", S.theme, (S.themes || [])), "Color theme for terminal TUI") +
           f("Trusted proxies", '<input type="text" id="s-proxies" name="trusted_proxies" spellcheck="false" placeholder="10.0.0.0/8, 192.168.0.0/16" value="' +
-            G.esc((S.trusted_proxies || []).join(", ")) + '">', "CIDRs trusted for X-Forwarded-For") +
-          '<div class="field"><label>Safety &amp; scope</label><div class="u-col6">' +
-            '<label class="check"><input type="checkbox" id="s-forks" name="include_forks"' + (S.include_forks ? " checked" : "") + "> Mirror forked repositories</label>" +
+            G.esc((S.trusted_proxies || []).join(", ")) + '">', "CIDRs trusted when running behind a reverse proxy") +
+          '<div class="form-section-title">Hooks &amp; route scope</div>' +
+          f("Before sync command", '<input type="text" id="s-hookpre" spellcheck="false" placeholder="/path/to/pre-sync" value="' +
+            G.esc((S.hooks && S.hooks.pre) || "") + '">', "Runs before sync (no shell); non-zero exit aborts") +
+          f("After sync command", '<input type="text" id="s-hookpost" spellcheck="false" placeholder="/path/to/post-sync" value="' +
+            G.esc((S.hooks && S.hooks.post) || "") + '">', "Runs after sync with GITSYNC_OK / FAILED / ELAPSED") +
+          '<div class="field"><label>Scope &amp; route control</label><div class="check-group">' +
+            '<label class="check"><input type="checkbox" id="s-apply-routes"' + (routes.length ? " checked" : "") + "> Apply these settings to all existing routes</label>" +
+            '<label class="check"><input type="checkbox" id="s-forks" name="include_forks"' + (S.include_forks ? " checked" : "") + "> Mirror forked repositories (include forks)</label>" +
             '<label class="check danger-check"><input type="checkbox" id="s-relax" name="relax_protection"' + (S.relax_protection ? " checked" : "") + "> Allow force-push over branch protection</label>" +
-          "</div></div>";
+          '</div>' + (overrides.length ? '<div class="hint warn">Overridden in route: ' + G.esc(overrides.join(", ")) + " (saving with Apply replaces those)</div>" : "") + "</div>";
 
-        var cleanSched = String(S.scheduler || "—").replace(/,\s*next\s+.*$/i, "").trim();
+        var cleanSched = String(S.scheduler || "—").replace(/,\s*next\s+.*$/i, "").replace(/\btimer:\s*/i, "").trim();
         host.querySelector("#sched-status").textContent = "Timer: " + cleanSched +
           (S.next_run && cleanSched.indexOf(S.next_run) === -1 ? " · next " + S.next_run : "");
         host.querySelector("#paths").innerHTML =
-          "config: " + G.esc(S.paths.config) + "<br>mirrors: " + G.esc(S.paths.mirror) +
-          "<br>log: " + G.esc(S.paths.log) + "<br>data: " + G.esc(S.paths.data);
+          "<dt>config</dt><dd>" + G.esc(S.paths.config) + "</dd>" +
+          "<dt>mirrors</dt><dd>" + G.esc(S.paths.mirror) + "</dd>" +
+          "<dt>log</dt><dd>" + G.esc(S.paths.log) + "</dd>" +
+          "<dt>data</dt><dd>" + G.esc(S.paths.data) + "</dd>";
 
         var dirtyPill = host.querySelector("#settings-dirty");
         function setDirty() { if (dirtyPill) dirtyPill.classList.remove("hide"); }
-        formEl.addEventListener("change", function (e) {
-          if (e && e.target && e.target.id === "s-relax") return;
-          setDirty();
-        });
-        formEl.addEventListener("input", function (e) {
-          if (e && e.target && e.target.id === "s-relax") return;
-          setDirty();
-        });
+        formEl.dataset.prevMode = curModeVal;
+        if (!formEl.dataset.wired) {
+          formEl.dataset.wired = "1";
+          formEl.addEventListener("change", function (e) {
+            if (e && e.target && (e.target.id === "s-relax" || e.target.id === "s-mode")) return;
+            setDirty();
+          });
+          formEl.addEventListener("input", function (e) {
+            if (e && e.target && e.target.id === "s-relax") return;
+            setDirty();
+          });
+        }
+
+        var modeEl = host.querySelector("#s-mode");
+        if (modeEl) {
+          modeEl.addEventListener("change", function () {
+            if (this.value !== "full_prune") {
+              formEl.dataset.prevMode = this.value;
+              setDirty();
+              return;
+            }
+            var self = this;
+            var fallback = formEl.dataset.prevMode || "safe";
+            G.modalConfirm({
+              title: "Enable Full 1:1 auto-delete?",
+              message: "When you delete a repository from your source account, subsequent syncs will automatically delete it from one-way backup targets too (keeps source forks safe, and refuses if the source looks empty).",
+              confirmText: "Enable Full 1:1",
+              danger: true
+            }).then(function (ok) {
+              if (ok) { formEl.dataset.prevMode = "full_prune"; setDirty(); }
+              else self.value = fallback;
+            });
+          });
+        }
 
         var relaxEl = host.querySelector("#s-relax");
         if (relaxEl) {
@@ -172,10 +211,15 @@
       if (!S) return Promise.resolve();
       var newSched = host.querySelector("#s-schedule").value;
       var schedChanged = newSched !== S.schedule;
+      var modeSel = host.querySelector("#s-mode").value;
+      var realMode = modeSel === "full_prune" ? "full" : modeSel;
+      var autoPrune = modeSel === "full_prune";
       var body = {
         schedule: newSched,
         workers: host.querySelector("#s-workers").value,
-        mode: host.querySelector("#s-mode").value,
+        mode: realMode,
+        auto_prune: autoPrune,
+        apply_to_routes: host.querySelector("#s-apply-routes") ? host.querySelector("#s-apply-routes").checked : false,
         mesh_conflict: host.querySelector("#s-conflict").value,
         include_forks: host.querySelector("#s-forks").checked,
         pace: host.querySelector("#s-pace").value,
@@ -220,9 +264,9 @@
     function renderNotifications(host) {
       host.innerHTML =
         '<section class="card" id="notify-card">' +
-          '<div class="bar">' +
-            '<div><span class="route-title">Notification channels</span> ' +
-            '<span class="muted u-fs12" id="n-state">Loading…</span></div>' +
+          '<div class="card-head">' +
+            '<div><h2 class="card-title">Notification channels ' +
+            '<span class="muted u-fs12" id="n-state">Loading…</span></h2></div>' +
             '<div class="actions">' +
               '<div class="inline-field" title="Routes can override this in Sync & Routes → Edit">' +
                 '<label for="n-on">Trigger</label>' +
@@ -236,22 +280,22 @@
 
         '<div class="split-2">' +
           '<section class="card">' +
-            '<div class="row mb"><span class="route-title">Discord</span><span id="n-b-discord"></span></div>' +
+            '<div class="card-head"><h2 class="card-title">Discord</h2><span id="n-b-discord"></span></div>' +
             f("Discord webhook URL", '<input type="password" id="n-discord" autocomplete="off" spellcheck="false" placeholder="Leave blank to keep stored URL">') +
           '</section>' +
           '<section class="card">' +
-            '<div class="row mb"><span class="route-title">Generic Webhook</span><span id="n-b-webhook"></span></div>' +
+            '<div class="card-head"><h2 class="card-title">Generic Webhook</h2><span id="n-b-webhook"></span></div>' +
             f("Webhook URL", '<input type="password" id="n-webhook" autocomplete="off" spellcheck="false" placeholder="https://example.com/hooks/gitsync">') +
           '</section>' +
           '<section class="card">' +
-            '<div class="row mb"><span class="route-title">Telegram</span><span id="n-b-telegram"></span></div>' +
+            '<div class="card-head"><h2 class="card-title">Telegram</h2><span id="n-b-telegram"></span></div>' +
             '<div class="form-grid">' +
               f("Bot token", '<input type="password" id="n-tgtoken" autocomplete="off" spellcheck="false" placeholder="Leave blank to keep stored token">') +
               f("Chat ID", '<input type="text" id="n-tgchat" placeholder="Required with token">') +
             '</div>' +
           '</section>' +
           '<section class="card">' +
-            '<div class="row mb"><span class="route-title">ntfy Push</span><span id="n-b-ntfy"></span></div>' +
+            '<div class="card-head"><h2 class="card-title">ntfy Push</h2><span id="n-b-ntfy"></span></div>' +
             '<div class="form-grid">' +
               f("Topic URL", '<input type="password" id="n-ntfy" autocomplete="off" spellcheck="false" placeholder="https://ntfy.sh/my-topic">') +
               f("Access token (optional)", '<input type="password" id="n-ntfytoken" autocomplete="off" spellcheck="false" placeholder="For protected topics">') +
@@ -260,7 +304,7 @@
         '</div>' +
 
         '<section class="card">' +
-          '<div class="row mb"><span class="route-title">Email (SMTP)</span><span id="n-b-smtp"></span></div>' +
+          '<div class="card-head"><h2 class="card-title">Email (SMTP)</h2><span id="n-b-smtp"></span></div>' +
           '<div class="form-grid-3">' +
             f("SMTP host", '<input type="text" id="n-smtphost" spellcheck="false" placeholder="smtp.example.com">') +
             f("Port", '<input type="number" id="n-smtpport" value="587" min="1" max="65535" inputmode="numeric">') +
@@ -374,15 +418,15 @@
     function renderSecurity(host) {
       host.innerHTML =
         '<section class="card">' +
-          '<div class="bar">' +
-            '<div><span class="route-title">Password sign-in</span> ' +
-            '<span class="muted u-fs12" id="pw-state">Loading…</span></div>' +
+          '<div class="card-head">' +
+            '<div><h2 class="card-title">Password sign-in ' +
+            '<span class="muted u-fs12" id="pw-state">Loading…</span></h2></div>' +
             '<div class="actions">' +
               '<button class="btn sm danger" id="pw-disable" type="button">Disable password</button>' +
               '<button class="btn sm primary" id="pw-save" type="button">Set password</button>' +
             '</div>' +
           '</div>' +
-          '<div class="form-grid-3 mt">' +
+          '<div class="form-grid-3">' +
             f("Username", '<input type="text" id="pw-user" name="username" autocomplete="username" spellcheck="false" placeholder="admin">') +
             f("New password", '<input type="password" id="pw-pass" name="new_password" autocomplete="new-password" spellcheck="false" placeholder="At least 8 characters">') +
             f("Confirm password", '<input type="password" id="pw-confirm" name="confirm_password" autocomplete="new-password" spellcheck="false" placeholder="Repeat password">') +
@@ -391,32 +435,32 @@
 
         '<div class="split-2">' +
           '<section class="card">' +
-            '<div class="bar">' +
-              '<span class="route-title">Active browser sessions</span>' +
+            '<div class="card-head">' +
+              '<h2 class="card-title">Active browser sessions</h2>' +
               '<div class="actions">' +
                 '<button class="btn sm" id="sessions-refresh" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
                 '<button class="btn sm danger" id="sessions-revoke-all" type="button">Sign out everywhere</button>' +
               '</div>' +
             '</div>' +
-            '<div id="sessions-body" class="stack mt">' + G.loading() + '</div>' +
+            '<div id="sessions-body" class="stack">' + G.loading() + '</div>' +
           '</section>' +
 
           '<section class="card">' +
-            '<div class="bar">' +
-              '<span class="route-title">Webhook receiver</span>' +
+            '<div class="card-head">' +
+              '<h2 class="card-title">Webhook receiver</h2>' +
               '<div class="actions">' +
                 '<button class="btn sm" id="wh-rotate" type="button">Rotate secret</button>' +
                 '<button class="btn sm" id="wh-install" type="button">Install service</button>' +
                 '<button class="btn sm danger" id="wh-stop" type="button">Stop</button>' +
               '</div>' +
             '</div>' +
-            '<div class="mono mt u-fs125" id="wh-status">—</div>' +
+            '<div class="mono u-fs125" id="wh-status">—</div>' +
           '</section>' +
         '</div>' +
 
         '<section class="card" id="scopes" tabindex="-1">' +
-          '<div class="bar"><span class="route-title">Required token scopes</span></div>' +
-          '<div id="scopes-body" class="mt">' + G.loading() + '</div>' +
+          '<div class="card-head"><h2 class="card-title">Required token scopes</h2></div>' +
+          '<div id="scopes-body">' + G.loading() + '</div>' +
         '</section>';
 
       host.querySelector("#pw-save").addEventListener("click", function () { G.busy(this, function () { return savePassword(host); }); });
@@ -457,12 +501,12 @@
       return G.api("GET", "/api/sessions").then(function (d) {
         var rows = d.sessions || [];
         if (!rows.length) { box.innerHTML = '<div class="muted">No active sessions.</div>'; return; }
-        box.innerHTML = rows.map(function (s) {
+        box.innerHTML = '<div class="list-rows">' + rows.map(function (s) {
           var age = s.last_seen ? Math.max(0, Math.floor(Date.now() / 1000 - Number(s.last_seen))) : null;
-          return '<div class="row"><span>' + G.esc(uaLabel(s.ua)) +
+          return '<div class="row list-row"><span>' + G.esc(uaLabel(s.ua)) +
             ' <span class="mono muted u-fs12">· ' + G.esc(s.ip || "unknown IP") + "</span></span>" +
             '<span class="muted u-fs12">' + (age === null ? "—" : G.esc(G.ago(age))) + "</span></div>";
-        }).join("");
+        }).join("") + "</div>";
       }).catch(function (e) { box.innerHTML = G.errorBox(e); });
     }
 

@@ -19,13 +19,15 @@
               { v: "bad", l: "Errors only" },
               { v: "warn", l: "Warnings & errors" }
             ])) + "</div>" +
-          '<label class="check u-mb2"><input type="checkbox" id="l-auto" name="auto_refresh"> Auto-refresh (3s)</label>' +
+          '<label class="check"><input type="checkbox" id="l-auto" name="auto_refresh"> Auto-refresh (3s)</label>' +
           '<button class="btn sm" id="l-refresh" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
           '<a class="btn sm" href="/api/log/download">' + G.I.download + '<span>Download log</span></a>' +
         "</div>" +
-        '<div class="muted mb u-fs125" id="l-meta"></div>' +
-        '<div class="viewer" id="l-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log output">' +
-          G.loading() + "</div>" +
+        '<div class="toolbar-sep">' +
+          '<div class="muted mb u-fs125" id="l-meta"></div>' +
+          '<div class="viewer" id="l-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log output">' +
+            G.loading() + "</div>" +
+        "</div>" +
       "</section>";
 
     host.querySelector("#l-refresh").addEventListener("click", load);

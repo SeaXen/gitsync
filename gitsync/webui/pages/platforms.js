@@ -22,7 +22,6 @@
     var _pollTimer = null;
 
     var barControls =
-      '<span class="muted u-fs12" id="plats-sub">Loading…</span>' +
       '<button class="btn sm" id="plat-refresh-btn" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
       '<button class="btn sm" id="plat-scopes-btn" type="button">' + G.I.shield + '<span>Token scopes</span></button>' +
       '<button class="btn sm" id="gh-login-btn" type="button">Sign in with GitHub</button>' +
@@ -32,20 +31,24 @@
       opts.actionsHost.innerHTML = barControls;
       host.innerHTML =
         '<div id="form-host"></div>' +
-        '<section class="card"><div id="plats-table">' + G.loading() + '</div></section>';
+        '<section class="card">' +
+          '<div class="card-head">' +
+            '<div class="card-head-title"><h2 class="card-title">Configured platforms</h2>' +
+            '<span class="muted u-fs12" id="plats-sub">Loading…</span></div>' +
+          '</div>' +
+          '<div id="plats-table">' + G.loading() + '</div>' +
+        '</section>';
     } else {
       host.innerHTML =
-        '<div class="row">' +
-          '<div class="muted u-fs125" id="plats-sub">Loading connected platforms…</div>' +
-          '<div class="actions">' +
-            '<button class="btn sm" id="plat-refresh-btn" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
-            '<button class="btn sm" id="plat-scopes-btn" type="button">' + G.I.shield + '<span>Token scopes</span></button>' +
-            '<button class="btn sm" id="gh-login-btn" type="button">Sign in with GitHub</button>' +
-            '<button class="btn sm primary" id="add-btn" type="button">' + G.I.plus + '<span>Add platform</span></button>' +
-          '</div>' +
-        '</div>' +
         '<div id="form-host"></div>' +
-        '<section class="card"><div id="plats-table">' + G.loading() + '</div></section>';
+        '<section class="card">' +
+          '<div class="card-head">' +
+            '<div class="card-head-title"><h2 class="card-title">Configured platforms</h2>' +
+            '<span class="muted u-fs12" id="plats-sub">Loading…</span></div>' +
+            '<div class="actions">' + barControls + '</div>' +
+          '</div>' +
+          '<div id="plats-table">' + G.loading() + '</div>' +
+        '</section>';
     }
 
     var actionRoot = opts.actionsHost || host;
@@ -72,8 +75,8 @@
         var live = state.list.filter(function (r) { return r.enabled && r.ok; }).length;
         var sub = document.getElementById("plats-sub");
         if (sub) {
-          sub.textContent = state.list.length + " site(s), " + live + " connected" +
-            (d.refreshing ? " · updating…" : "");
+          sub.textContent = state.list.length + " platform" + (state.list.length === 1 ? "" : "s") +
+            " · " + live + " connected" + (d.refreshing ? " · updating…" : "");
         }
         renderTable();
         clearTimeout(_pollTimer);
@@ -103,19 +106,19 @@
           ? '<div class="muted u-fs12 u-mt2">Rate: ' + r.rate_limit.remaining + "/" + r.rate_limit.limit + "</div>"
           : "";
         var errHtml = (!r.ok && r.enabled && r.info)
-          ? '<div class="bad u-fs12 u-mt2">' + G.esc(G.cleanError(r.info)) +
-            ' <button type="button" class="linkbtn u-fs12" data-inspect="' + idx + '">details</button></div>'
+          ? '<div class="list-row-err">' + G.esc(G.cleanError(r.info)) +
+            ' <button type="button" class="linkbtn u-fs12" data-inspect="' + idx + '">Details</button></div>'
           : "";
         return "<tr>" +
-          '<td><i class="dot ' + (!r.enabled ? "off" : r.ok ? "" : "bad") + '"></i>' +
-            "<strong>" + G.esc(r.name) + "</strong>" + errHtml + "</td>" +
-          '<td><span class="mono muted">' + G.esc(r.type) + "</span></td>" +
+          '<td class="td-name"><div class="u-row6"><i class="dot ' + (!r.enabled ? "off" : r.ok ? "" : "bad") + '"></i>' +
+            "<strong>" + G.esc(r.name) + "</strong></div>" + errHtml + "</td>" +
+          '<td><span class="mono muted nowrap">' + G.esc(r.type) + "</span></td>" +
           "<td>" + statusBadge(r) + "</td>" +
           "<td>" + G.tokenStateBadge(r.token_state) + rateHtml + "</td>" +
-          '<td class="mono muted">' + (r.repo_count === null ? "—" : r.repo_count) + "</td>" +
-          '<td class="mono muted nowrap">' + G.esc(extra) + "</td>" +
+          '<td class="mono muted nowrap">' + (r.repo_count === null ? "—" : r.repo_count) + "</td>" +
+          '<td class="mono muted td-url" title="' + G.esc(extra) + '">' + G.esc(extra) + "</td>" +
           '<td><div class="actions-nowrap">' +
-            (r.type === "github" ? '<button class="btn sm" type="button" data-act="gh-login" data-n="' + G.esc(r.name) + '">Browser login</button>' : "") +
+            (r.type === "github" ? '<button class="btn sm" type="button" data-act="gh-login" data-n="' + G.esc(r.name) + '">GitHub login</button>' : "") +
             '<button class="btn sm" type="button" data-act="test" data-n="' + G.esc(r.name) + '" aria-label="Test ' + G.esc(r.name) + '">Test</button>' +
             '<button class="btn sm" type="button" data-act="edit" data-n="' + G.esc(r.name) + '" aria-label="Edit ' + G.esc(r.name) + '">Edit</button>' +
             '<button class="btn sm" type="button" data-act="toggle" data-n="' + G.esc(r.name) + '" aria-label="' + (r.enabled ? "Disable " : "Enable ") + G.esc(r.name) + '">' +
@@ -250,13 +253,13 @@
           G.esc(val("f-sshport", editing && editing.ssh_port ? editing.ssh_port : 22)) + '">', "Only used with SSH");
       }
       fhost.innerHTML =
-        '<section class="card mb"><div class="bar"><span class="route-title">' +
-        (editing ? "Edit " + G.esc(editing.name) : "Add platform") + "</span>" +
+        '<section class="card mb"><div class="card-head"><h2 class="card-title">' +
+        (editing ? "Edit " + G.esc(editing.name) : "Add platform") + "</h2>" +
         '<div class="actions">' +
-        '<button class="btn" id="f-cancel" type="button">Cancel</button>' +
-        '<button class="btn primary" id="f-save" type="button">' + (editing ? "Save platform" : "Add platform") + "</button>" +
+        '<button class="btn sm" id="f-cancel" type="button">Cancel</button>' +
+        '<button class="btn sm primary" id="f-save" type="button">' + (editing ? "Save platform" : "Add platform") + "</button>" +
         "</div></div>" +
-        '<div class="form-grid mt">' + f + "</div></section>";
+        '<div class="form-grid">' + f + "</div></section>";
       fhost.querySelector("#f-cancel").addEventListener("click", function () {
         state.showForm = false; state.editing = null; fhost.innerHTML = "";
         host.querySelector("#add-btn").focus();

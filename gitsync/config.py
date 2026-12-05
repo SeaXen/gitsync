@@ -68,6 +68,7 @@ DEFAULT_CONFIG = {
         # user asks for it (P0-7); a mesh must not silently overwrite the
         # older side of a disagreement either (P0-8)
         "mode": "safe",          # full = exact mirror (prunes), safe = never delete
+        "auto_prune": False,     # also delete whole target repos missing on source
         "mesh_conflict": "skip", # newest | skip
         "schedule": "hourly",    # hourly | 6h | 12h | daily | off
         "include_forks": False,
@@ -441,6 +442,13 @@ def route_mode(cfg, route=None):
     so a config without settings["mode"] force-pushed and pruned.
     """
     return (route or {}).get("mode") or setting(cfg, "mode", DEFAULT_MODE)
+
+
+def route_auto_prune(cfg, route=None):
+    """whether a one-way full-mode route also deletes missing target repos."""
+    if route and route.get("auto_prune") is not None:
+        return bool(route.get("auto_prune"))
+    return bool(setting(cfg, "auto_prune", False))
 
 
 def prune_targets(cfg, route=None):

@@ -1742,7 +1742,9 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                         {"route": route.get("name"), "repo": repo["name"],
                          "error": "; ".join(errors)[:200]})
 
-        if prune_repos:
+        auto_prune = C.route_auto_prune(cfg, route)
+        if prune_repos or (not mesh and mode == "full" and auto_prune
+                           and C.prune_targets(cfg, route)):
             _prune_route_repos(cfg, route, repos, dry_run, totals)
 
         # per-route counters: notifications and the UI both need to know

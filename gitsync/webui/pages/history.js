@@ -49,10 +49,15 @@
         });
         return;
       }
-      var sparkHtml = (d.spark && d.spark.length)
-        ? '<div class="mb"><div class="muted u-fs125">Duration trend (last ' + d.spark.length + " runs)</div>" +
-          G.svgSpark(d.spark) + "</div>"
-        : "";
+      var sparkHtml = "";
+      if (d.spark && d.spark.length) {
+        var lo = Math.min.apply(null, d.spark), hi = Math.max.apply(null, d.spark);
+        var last = d.spark[d.spark.length - 1];
+        sparkHtml = '<div class="mb"><div class="spark-head">' +
+          '<span class="card-title">Duration trend (last ' + d.spark.length + ' runs)</span>' +
+          '<span class="mono muted u-fs12">min ' + lo + 's · max ' + hi + 's · latest ' + last + 's</span>' +
+          '</div>' + G.svgSpark(d.spark) + '</div>';
+      }
       var rows = recs.map(function (r, i) {
         var bad = (r.failed || 0) + (r.partial || 0);
         var fails = (r.failures || []).map(function (f) {

@@ -739,6 +739,39 @@ class TestGitsyncWebappPlaywright(unittest.TestCase):
                 with W._cache_lock:
                     W._cache.clear()
 
+    def test_10_custom_dropdown_interaction(self):
+        """Verify custom accessible dropdown opens, navigates, syncs native <select>, and closes."""
+        self._login()
+        self.page.goto(f"{self.base_url}/settings.html")
+        self.page.wait_for_load_state("networkidle")
+
+        sched_btn = self.page.locator("#s-schedule").locator("..").locator(".gs-sel-btn")
+        expect(sched_btn).to_be_visible()
+        sched_btn.click()
+
+        menu = self.page.locator(".gs-sel-menu[role='listbox']")
+        expect(menu).to_be_visible()
+        self.page.wait_for_timeout(120)
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "17_dropdown_open_dark.png"))
+
+        opt_12h = menu.locator(".gs-sel-opt", has_text="Every 12 hours")
+        expect(opt_12h).to_be_visible()
+        opt_12h.click()
+        expect(menu).not_to_be_visible()
+        self.assertEqual(self.page.locator("#s-schedule").input_value(), "12h")
+        expect(self.page.locator("#s-schedule").locator("..").locator(".gs-sel-val")).to_have_text("Every 12 hours")
+        expect(self.page.locator("#settings-dirty")).to_be_visible()
+
+        # Verify keyboard open + Escape close in light theme
+        self.page.evaluate("document.documentElement.setAttribute('data-theme', 'light')")
+        sched_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        self.page.wait_for_timeout(120)
+        self.page.screenshot(path=os.path.join(ARTIFACT_DIR, "18_dropdown_open_light.png"))
+        self.page.keyboard.press("Escape")
+        expect(menu).not_to_be_visible()
+
 
 if __name__ == "__main__":
     unittest.main()
