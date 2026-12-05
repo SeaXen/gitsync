@@ -7246,5 +7246,161 @@ class GitControlAndWebApiTests(unittest.TestCase):
                 C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
 
 
+class TestAuditBugFixes(unittest.TestCase):
+    def test_cold_cache_and_target_hub_mirror_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            with W._cache_lock:
+                W._cache.clear()
+            try:
+                hub = os.path.join(td, "mirrors")
+                C.CONFIG_DIR = td
+                C.CONFIG_FILE = os.path.join(td, "config.json")
+                C.DATA_DIR = td
+                C.MIRROR_DIR = hub
+                os.makedirs(os.path.join(hub, "github"), exist_ok=True)
+                demo_hub = os.path.join(hub, "github", "SeaXen__demo.git")
+                GitControlAndWebApiTests._init_sample_bare(
+                    os.path.dirname(demo_hub), "SeaXen__demo"
+                )
+                cfg = {
+                    "platforms": {
+                        "gh": {"type": "github", "enabled": True, "url": "https://github.com", "token": "t"},
+                        "gl": {"type": "gitlab", "enabled": True, "url": "https://gitlab.com", "token": "t"},
+                    },
+                    "routes": [{"name": "r1", "source": "gh", "targets": ["gl"], "mode": "safe"}],
+                    "settings": {},
+                }
+                C.save_config(cfg)
+                with patch.object(
+                    P.GitHubPlatform, "list_repos",
+                    return_value=[{"name": "demo", "id": "SeaXen/demo", "private": True, "description": "secret"}],
+                ), patch.object(
+                    P.GitLabPlatform, "list_repos",
+                    return_value=[{"name": "demo", "id": "alice/demo", "private": True}],
+                ):
+                    _p, _pc, robj, mpath, hub_ok, _wd = W._resolve_hub_repo(cfg, "gh", "demo", require_hub=True)
+                    self.assertTrue(hub_ok)
+                    self.assertEqual(os.path.realpath(mpath), os.path.realpath(demo_hub))
+                    self.assertTrue(robj["private"])
+                    self.assertEqual(robj["id"], "SeaXen/demo")
+
+                    with W._cache_lock:
+                        W._cache.clear()
+                    # Target platform must still resolve the route source mirror
+                    _p2, _pc2, _r2, mpath2, hub_ok2, _wd2 = W._resolve_hub_repo(cfg, "gl", "demo", require_hub=True)
+                    self.assertTrue(hub_ok2)
+                    self.assertEqual(os.path.realpath(mpath2), os.path.realpath(demo_hub))
+            finally:
+                with W._cache_lock:
+                    W._cache.clear()
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
+    def test_gitlab_blank_owner_resolution(self):
+        gl = P.make("gl", {"type": "gitlab", "url": "https://gitlab.example", "owner": "", "token": "tok"})
+        with patch.object(gl, "user", return_value="alice"), patch.object(gl, "_api", return_value=(204, {})) as m_api:
+            self.assertEqual(gl._project_id({"name": "myrepo"}), "alice%2Fmyrepo")
+            self.assertEqual(
+                gl._project_id({"name": "sub", "id": "team/sub", "clone_url": "https://gitlab.example/team/sub.git"}),
+                "team%2Fsub",
+            )
+            ok, err = gl.delete_repo({"name": "myrepo"})
+            self.assertTrue(ok, err)
+            m_api.assert_any_call("/projects/alice%2Fmyrepo", "DELETE")
+
+    def test_local_layout_working_set_default_delete_and_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare_base = os.path.join(td, "bare_root")
+            cat = P.make("cat", {"type": "local", "path": bare_base, "local_layout": "category"})
+            dest = cat.ensure_repo({"name": "app", "category": "Games"})
+            sample = GitControlAndWebApiTests._init_sample_bare(td, "seed")
+            subprocess.check_call(["git", "clone", "--bare", "-q", sample, dest + ".tmp"])
+            shutil.rmtree(dest)
+            os.replace(dest + ".tmp", dest)
+            ok, err = cat.set_default_branch({"name": "app", "category": "Games"}, "dev")
+            self.assertTrue(ok, err)
+            sha, perr = M._head_probe(cat, {"name": "app", "category": "Games"})
+            self.assertIsNone(perr)
+            self.assertTrue(sha and len(sha) >= 7)
+            ok_d, err_d = cat.delete_repo({"name": "app", "category": "Games"})
+            self.assertTrue(ok_d, err_d)
+            self.assertFalse(os.path.exists(dest))
+
+            wk_root = os.path.join(td, "wk_root")
+            wk = os.path.join(wk_root, "myproj")
+            subprocess.check_call(["git", "clone", "-q", sample, wk])
+            subprocess.check_call(["git", "-C", wk, "branch", "dev", "origin/dev"])
+            wp = P.make("wp", {"type": "local", "path": wk_root, "local_mode": "working"})
+            ok_w, err_w = wp.set_default_branch({"name": "myproj"}, "dev")
+            self.assertTrue(ok_w, err_w)
+            ok_wd, err_wd = wp.delete_repo({"name": "myproj"})
+            self.assertTrue(ok_wd, err_wd)
+            self.assertFalse(os.path.exists(wk))
+
+    def test_slack_notify_test_and_config_load_deep_merge(self):
+        cfg = {"settings": {"notify": {"slack_webhook": "https://hooks.slack.com/services/T0/B0/XXXXXXXX"}}}
+        with patch.object(NT, "_send_slack", return_value=True) as mock_slack, \
+                patch.object(NT, "smtp_send", side_effect=AssertionError("smtp_send must not run for slack")):
+            ok, msg = NT.notify_test(cfg)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "slack: sent")
+        mock_slack.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as td:
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            try:
+                C.CONFIG_DIR = td
+                C.CONFIG_FILE = os.path.join(td, "config.json")
+                C.DATA_DIR = td
+                C.MIRROR_DIR = os.path.join(td, "mirrors")
+                with open(C.CONFIG_FILE, "w", encoding="utf-8") as f:
+                    json.dump({"settings": {"notify": {"discord_webhook": "https://discord.com/api/webhooks/1/a"}, "hooks": {"pre": "echo hi"}}}, f)
+                loaded = C.load_config()
+                self.assertIn("slack_webhook", loaded["settings"]["notify"])
+                self.assertIn("events", loaded["settings"]["notify"])
+                self.assertIn("post", loaded["settings"]["hooks"])
+                self.assertEqual(loaded["settings"]["hooks"]["pre"], "echo hi")
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
+    def test_cmd_git_owner_mirror_and_push_failure_exit_code(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            old_paths = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            try:
+                hub = os.path.join(td, "mirrors")
+                C.CONFIG_DIR = td
+                C.CONFIG_FILE = os.path.join(td, "config.json")
+                C.DATA_DIR = td
+                C.MIRROR_DIR = hub
+                os.makedirs(os.path.join(hub, "github"), exist_ok=True)
+                GitControlAndWebApiTests._init_sample_bare(os.path.join(hub, "github"), "SeaXen__demo")
+                C.save_config({
+                    "platforms": {"gh": {"type": "github", "enabled": True, "url": "https://github.com", "token": "t"}},
+                    "routes": [],
+                    "settings": {},
+                })
+                args_refs = SimpleNamespace(action="refs", repo="demo", platform="gh")
+                rc = M.cmd_git(args_refs)
+                self.assertEqual(rc, 0)
+
+                args_br = SimpleNamespace(action="branch", repo="demo", platform="gh",
+                                          ref="feat-test", target="main", delete=False, push=True)
+                with patch("gitsync.gitinspect.push_ref", return_value=(False, "denied")):
+                    rc2 = M.cmd_git(args_br)
+                self.assertEqual(rc2, 1)
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old_paths
+
+    def test_tui_source_safety_and_channel_parity(self):
+        import inspect
+        from gitsync import tui
+        src_repos = inspect.getsource(tui.repos_screen)
+        self.assertNotIn("for n, _, _ in items", src_repos)
+        src_tools = inspect.getsource(tui._tools_screen)
+        self.assertIn("type 'uninstall'", src_tools)
+        self.assertIn("Slack", [t for t, _ in tui.NOTIFY_CHANNELS])
+
+
 if __name__ == '__main__':
     unittest.main()

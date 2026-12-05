@@ -40,7 +40,7 @@ Developers, DevOps engineers, systems administrators, and power users managing g
 
 ## Evidence on Hand
 
-- Verified across 305+ automated test cases (305 unit/logic & helper tests + 5 Playwright end-to-end browser tests).
+- Verified across 408 automated tests (394 unit/logic & helper tests + 14 Playwright end-to-end browser & WCAG AA accessibility tests).
 - Clean code architecture verified through continuous master checklist security, lint, and schema audits.
 
 ## Product Principles

@@ -2383,11 +2383,21 @@ def h_repos(handler):
         # mirrors live at mirrors/{type}/{hub_rel(id)}.git now, so a
         # name+".git" check against the hub root missed every current mirror
         try:
-            mpath = SYNC.mirror_path(r, ptype)
-            mirrored = os.path.isdir(mpath)
+            mpath = SYNC.find_hub_mirror(cfg, name, r, ptype)
+            mirrored = bool(mpath) and os.path.isdir(mpath)
         except Exception:
             mpath = ""
             mirrored = False
+        inspect_path = mpath if mirrored else ""
+        if not inspect_path and ptype == "local" and not r.get("empty"):
+            cand_l = r.get("clone_url") or ""
+            if not cand_l:
+                try:
+                    cand_l = plat.repo_url(r)
+                except Exception:
+                    cand_l = ""
+            if cand_l and os.path.isdir(cand_l):
+                inspect_path = cand_l
         item = {"name": r["name"], "id": r.get("id") or r["name"],
                 "private": bool(r.get("private")),
                 "fork": bool(r.get("fork")),
@@ -2399,11 +2409,12 @@ def h_repos(handler):
                 "category": cat,
                 "paused": bool(rm.get("paused", False)),
                 "mirrored": mirrored,
+                "local_ready": bool(inspect_path and not mirrored),
                 "last_commit": None,
                 "last_commit_at": None}
         out.append(item)
-        if mirrored and mpath:
-            mirrored_paths.append((item, mpath))
+        if inspect_path:
+            mirrored_paths.append((item, inspect_path))
     if mirrored_paths:
         def _fill_commit(pair):
             item, mpath = pair
@@ -2423,7 +2434,7 @@ def h_repos(handler):
 
 
 def _resolve_hub_repo(cfg, platform, repo, require_hub=True):
-    """Validate (platform, repo) and resolve (plat, repo_obj, hub_path, working_dir)."""
+    """Validate (platform, repo) and resolve (plat, p, repo_obj, hub_path, hub_ok, working_dir)."""
     if not _valid_name(platform):
         raise _Http(400, "invalid platform name")
     if not repo or not re.match(r"^[A-Za-z0-9._-]{1,128}$", repo):
@@ -2433,29 +2444,39 @@ def _resolve_hub_repo(cfg, platform, repo, require_hub=True):
         raise _Http(404, "no such platform: %s" % platform)
     ptype = p.get("type")
     plat = P.make(platform, p)
-    repo_obj = {"name": repo, "id": repo}
+    repo_obj = None
     cache_key = "repos_list:%s:%s" % (platform, C.CONFIG_FILE)
     with _cache_lock:
         hit = _cache.get(cache_key)
-    if hit and hit[0]:
-        for cand in hit[0]:
+    repos_cached = hit[0] if (hit and hit[0] is not None and time.time() - hit[1] < 60) else None
+    if repos_cached is None and ptype != "generic":
+        try:
+            repos_cached = plat.list_repos()
+            with _cache_lock:
+                _cache[cache_key] = (repos_cached, time.time())
+        except Exception:
+            repos_cached = hit[0] if hit else None
+    if repos_cached:
+        for cand in repos_cached:
             if cand.get("name") == repo:
                 repo_obj = dict(cand)
                 break
-    mpath = SYNC.mirror_path(repo_obj, ptype)
+    if repo_obj is None:
+        repo_obj = {"name": repo, "id": repo}
+    rm = C.repo_meta(cfg, repo)
+    if rm.get("category") and not repo_obj.get("category"):
+        repo_obj["category"] = rm["category"]
+    mpath = SYNC.find_hub_mirror(cfg, platform, repo_obj, ptype) or SYNC.mirror_path(repo_obj, ptype)
     if not mpath or _confined_path(mpath, C.MIRROR_DIR) != os.path.realpath(mpath):
         raise _Http(403, "forbidden mirror path")
     working_dir = ""
     if ptype == "local" and (p.get("local_mode") or "bare") == "working":
-        rm = C.repo_meta(cfg, repo)
-        if rm.get("category") and not repo_obj.get("category"):
-            repo_obj["category"] = rm["category"]
         cand_w = plat.repo_url(repo_obj)
         if os.path.isdir(os.path.join(cand_w, ".git")):
             working_dir = cand_w
     hub_ok = os.path.isdir(mpath) and SYNC.mirror_is_valid(mpath)
     if not hub_ok and ptype == "local":
-        # Local bare folders can be inspected directly when no hub mirror exists yet
+        # Local bare or working folders can be inspected directly when no hub mirror exists yet
         cand_local = plat.repo_url(repo_obj)
         if os.path.isdir(cand_local) and (P.LocalPlatform._is_bare_git_dir(cand_local)
                                           or os.path.isdir(os.path.join(cand_local, ".git"))):
@@ -2612,12 +2633,26 @@ def h_repo_diff(handler):
     fetch_plat = (qs.get("fetch_platform") or [""])[0].strip()
     if not base:
         raise _Http(400, "base ref/SHA is required")
-    _p, _pc, robj, mpath, _ok, _wd = _resolve_hub_repo(cfg, platform, repo, require_hub=True)
+    plat, _pc, robj, mpath, hub_ok, _wd = _resolve_hub_repo(cfg, platform, repo, require_hub=False)
+    if not hub_ok:
+        if fetch_plat and _confined_path(mpath, C.MIRROR_DIR) == os.path.realpath(mpath):
+            os.makedirs(os.path.dirname(mpath), exist_ok=True)
+            rc_i, _, _ = P.run(["git", "init", "--bare", mpath], timeout=30)
+            hub_ok = rc_i == 0
+        if not hub_ok:
+            raise _Http(404, "repository '%s' is not mirrored in the local hub yet — click Sync first" % repo)
     if fetch_plat and _valid_name(fetch_plat):
+        rc_b, _, _ = P.run(["git", "-C", mpath, "cat-file", "-t", base], timeout=10)
+        if rc_b != 0:
+            try:
+                GI.fetch_sha_from_platform(mpath, plat, robj, base)
+            except Exception:
+                pass
         fp_cfg = C.platform(cfg, fetch_plat)
         if fp_cfg:
             try:
-                GI.fetch_sha_from_platform(mpath, P.make(fetch_plat, fp_cfg), robj, head)
+                GI.fetch_sha_from_platform(mpath, P.make(fetch_plat, fp_cfg),
+                                           {"name": repo, "id": repo, "category": robj.get("category", "")}, head)
             except Exception:
                 pass
     try:
@@ -2783,7 +2818,8 @@ def h_repo_branch(handler):
         raise _Http(400, "unknown branch action")
     _invalidate("repos_list")
     _audit("repo branch %s: %s/%s (%s)" % (action, platform, repo, b_name))
-    handler._json({"ok": True, "action": action, "branch": b_name, "results": results})
+    ok_any = (not results) or any(r.get("ok") for r in results)
+    handler._json({"ok": ok_any, "action": action, "branch": b_name, "results": results})
 
 
 def h_repo_tag(handler):
@@ -2831,7 +2867,8 @@ def h_repo_tag(handler):
     else:
         raise _Http(400, "unknown tag action")
     _audit("repo tag %s: %s/%s (%s)" % (action, platform, repo, t_name))
-    handler._json({"ok": True, "action": action, "tag": t_name, "results": results})
+    ok_any = (not results) or any(r.get("ok") for r in results)
+    handler._json({"ok": ok_any, "action": action, "tag": t_name, "results": results})
 
 
 def h_repo_meta(handler):
@@ -2862,7 +2899,8 @@ def h_repo_meta(handler):
             results.append({"platform": tn, "ok": False, "message": "not supported"})
     _invalidate("repos_list")
     _audit("repo meta updated: %s/%s" % (platform, repo))
-    handler._json({"ok": True, "results": results})
+    ok_any = (not results) or any(r.get("ok") for r in results)
+    handler._json({"ok": ok_any, "results": results})
 
 
 def h_repo_delete(handler):
@@ -2886,7 +2924,8 @@ def h_repo_delete(handler):
     _invalidate("platforms", "repos_list")
     _drop_compare_cache()
     _audit("repo deleted: %s/%s on %s" % (platform, repo, ",".join(r["platform"] for r in results)))
-    handler._json({"ok": True, "results": results})
+    ok_any = bool(results) and all(r.get("ok") for r in results)
+    handler._json({"ok": ok_any, "results": results})
 
 
 def h_repo_maint(handler):
@@ -2990,6 +3029,9 @@ def h_repo_resolve_conflict(handler):
         if r.get("name") == repo:
             robj = r
             break
+    rm = C.repo_meta(cfg, repo)
+    if rm.get("category") and not robj.get("category"):
+        robj["category"] = rm["category"]
     t_map = {}
     for tn in targets:
         if _valid_name(tn) and C.platform(cfg, tn):
@@ -3002,22 +3044,29 @@ def h_repo_resolve_conflict(handler):
             refspecs = ["+%s:%s" % (full_ref, full_ref)]
         except ValueError as e:
             raise _Http(400, str(e))
-    hub = SYNC.mirror_path(robj, w_plat.ptype)
+    hub = SYNC.find_hub_mirror(cfg, winner, robj, w_plat.ptype) or SYNC.mirror_path(robj, w_plat.ptype)
     # Fetch winner into hub, then force-push chosen ref(s) to target(s)
     if refspecs:
+        if not os.path.isdir(hub):
+            os.makedirs(os.path.dirname(hub), exist_ok=True)
+            P.run(["git", "init", "--bare", hub], timeout=30)
         url = w_plat.repo_url(robj)
         cu, u, tok = SYNC.split_url_auth(url)
         wenv = w_plat.git_env() if hasattr(w_plat, "git_env") else None
         if tok or (wenv and "GIT_ASKPASS" in wenv):
             wenv = SYNC.askpass_env(u, tok, base_env=wenv)
-        P.run(["git", "-C", hub, "fetch", "--force", cu] + refspecs, timeout=P.GIT_TIMEOUT, env=wenv)
-        errs = []
-        for tn, tp in t_map.items():
-            e = SYNC._push_target(tn, tp, robj, hub, "full", refspecs=refspecs,
-                                  relax=bool(C.setting(cfg, "relax_protection", False)))
-            if e:
-                errs.append(e)
-        status, detail = ("partial" if errs else "ok"), "; ".join(errs)
+        rc_f, _, err_f = P.run(["git", "-C", hub, "fetch", "--force", cu] + refspecs,
+                               timeout=P.GIT_TIMEOUT, env=wenv)
+        if rc_f != 0:
+            status, detail = "push-failed", (SYNC._short_error(err_f) or "fetch from winner failed")
+        else:
+            errs = []
+            for tn, tp in t_map.items():
+                e = SYNC._push_target(tn, tp, robj, hub, "full", refspecs=refspecs,
+                                      relax=bool(C.setting(cfg, "relax_protection", False)))
+                if e:
+                    errs.append(e)
+            status, detail = ("partial" if errs else "ok"), "; ".join(errs)
     else:
         status, detail, errs = SYNC.sync_repo(
             robj, w_plat, t_map, "full",
@@ -3025,7 +3074,7 @@ def h_repo_resolve_conflict(handler):
     _drop_compare_cache()
     _audit("conflict resolved: %s/%s winner=%s -> %s (%s)"
            % (route_name, repo, winner, ",".join(t_map), status))
-    handler._json({"ok": status in ("ok", "partial"), "status": status, "detail": detail})
+    handler._json({"ok": status == "ok", "status": status, "detail": detail})
 
 
 def h_verify_report(handler):

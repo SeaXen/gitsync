@@ -286,6 +286,81 @@ def mirror_is_valid(path):
     return rc == 0 and out.strip() == "true"
 
 
+def find_hub_mirror(cfg, platform_name, repo, ptype=None):
+    """Locate an existing hub mirror for (platform_name, repo), or return ''.
+
+    Handles three cases mirror_path() alone misses:
+    1. Cold cache / CLI calls that only know `repo["name"]` (not `owner/name`).
+    2. Target platforms (e.g. gitlab/forgejo/local synced from github), whose
+       mirror lives under the route source's type directory.
+    3. Legacy flat mirrors/{name}.git directories.
+    """
+    if isinstance(repo, str):
+        repo = {"name": repo, "id": repo}
+    name = repo.get("name") or repo.get("id") or ""
+    if not name:
+        return ""
+    pcfg = (C.platform(cfg, platform_name) if cfg and platform_name else None) or {}
+    if not ptype:
+        ptype = pcfg.get("type") or "local"
+
+    direct = mirror_path(repo, ptype)
+    if direct and os.path.isdir(direct):
+        return direct
+
+    leaf_suffix = "__" + P._fs_unique(name) + ".git"
+    exact_leaf = hub_rel(name) + ".git"
+
+    def _scan_type(t, owner_hint=""):
+        if not t:
+            return ""
+        tdir = os.path.join(C.MIRROR_DIR, t)
+        if not os.path.isdir(tdir):
+            return ""
+        if owner_hint:
+            cand = os.path.join(tdir, hub_rel("%s/%s" % (owner_hint, name)) + ".git")
+            if os.path.isdir(cand):
+                return cand
+        exact = os.path.join(tdir, exact_leaf)
+        if os.path.isdir(exact):
+            return exact
+        matches = []
+        try:
+            with os.scandir(tdir) as it:
+                for e in it:
+                    if e.is_dir() and not e.is_symlink() and e.name.endswith(leaf_suffix):
+                        matches.append(e.path)
+        except OSError:
+            return ""
+        if len(matches) == 1:
+            return matches[0]
+        return ""
+
+    hit = _scan_type(ptype, pcfg.get("owner") or "")
+    if hit:
+        return hit
+
+    for r in (C.routes(cfg) if cfg else []):
+        peers = [r.get("source")] + list(r.get("targets") or [])
+        if platform_name and platform_name not in peers:
+            continue
+        src_name = r.get("source")
+        src_cfg = C.platform(cfg, src_name) or {}
+        src_type = src_cfg.get("type") or ""
+        if src_type:
+            cand = mirror_path(repo, src_type)
+            if cand and os.path.isdir(cand):
+                return cand
+            hit = _scan_type(src_type, src_cfg.get("owner") or "")
+            if hit:
+                return hit
+
+    legacy = os.path.join(C.MIRROR_DIR, P._fs_safe(name) + ".git")
+    if os.path.isdir(legacy):
+        return legacy
+    return ""
+
+
 def _norm_glob_list(val):
     if not val:
         return []
@@ -432,8 +507,10 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
                 except Exception as e:
                     log("    %s meta sync skipped: %s" % (tname, str(e)[:100]))
             if src_releases and hasattr(tplat, "ensure_release"):
-                src_tok = getattr(source, "token", None)
-                src_style = "private-token" if source.ptype == "gitlab" else "token"
+                src_tok = (source._gh_token() if hasattr(source, "_gh_token") else None) or getattr(source, "token", None)
+                src_style = ("private-token" if source.ptype == "gitlab"
+                             else "bearer" if source.ptype == "bitbucket"
+                             else "token")
                 for rel in src_releases:
                     try:
                         tplat.ensure_release(repo, rel, src_token=src_tok,
@@ -1180,7 +1257,15 @@ def route_selection(cfg, route, repos):
 
     Returns (kept, skipped) — the same shape `_apply_route_skips` produces.
     """
-    return _apply_route_skips(cfg, route, _filter_repos(repos, route))
+    kept, skipped = _apply_route_skips(cfg, route, _filter_repos(repos, route))
+    out = []
+    for r in kept:
+        rm = C.repo_meta(cfg, r.get("name") or "")
+        if rm.get("category") and not r.get("category"):
+            r = dict(r)
+            r["category"] = rm["category"]
+        out.append(r)
+    return out, skipped
 
 
 def _mirror_extras(hub):
@@ -1293,7 +1378,8 @@ def _plan_repo(repo, source, targets, mode):
     """
     name = repo["name"]
     src_url = repo.get("clone_url")
-    src_refs = _ls_remote_map(src_url) if src_url else {}
+    senv = source.git_env() if hasattr(source, "git_env") else None
+    src_refs = _ls_remote_map(src_url, env=senv) if src_url else {}
     if not src_refs:
         return ["cannot reach source %s" % name], "error"
     src_head = src_refs.get("HEAD")
@@ -1318,7 +1404,8 @@ def _plan_repo(repo, source, targets, mode):
             actions.append("%s: cannot probe (%s)" % (tname, str(e)[:60]))
             behind += 1
             continue
-        trefs = _ls_remote_map(url)
+        tenv = tplat.git_env() if hasattr(tplat, "git_env") else None
+        trefs = _ls_remote_map(url, env=tenv)
         if not trefs:
             # unreachable (or not created yet). Must be checked before any
             # use of trefs: an unreachable target used to crash the plan and
@@ -2052,7 +2139,7 @@ def prune_repos(cfg, route, dry_run=False):
             log("  prune: cannot list %s — skipped (%s)"
                 % (tname, str(e)[:100]))
             continue
-        gone = [{"name": r["name"], "why": "not on the source"}
+        gone = [{"name": r["name"], "why": "not on the source", "repo": r}
                 for r in have if r["name"] not in src_names]
         if gone:
             out[tname] = gone
@@ -2092,7 +2179,7 @@ def _prune_route_repos(cfg, route, repos, dry_run, totals):
         plat = P.make(tname, C.platform(cfg, tname))
         for it in items:
             try:
-                ok, err = plat.delete_repo({"name": it["name"]})
+                ok, err = plat.delete_repo(it.get("repo") or {"name": it["name"]})
             except Exception as e:
                 ok, err = False, str(e)[:120]
             if ok:
@@ -2169,11 +2256,14 @@ def _refs_local(path):
     return refs
 
 
-def _refs_remote(url):
+def _refs_remote(url, env=None):
     """({ref: sha}, error) from `git ls-remote` (works for paths and URLs)."""
     # stdin is /dev/null inside P.run, so this fails fast instead of hanging
     # on a credential prompt for a private repo with a bad token
-    rc, out, err = P.run(["git", "ls-remote", url], timeout=P.GIT_TIMEOUT)
+    clean_url, user, token = split_url_auth(url)
+    if token or (env and "GIT_ASKPASS" in env):
+        env = askpass_env(user, token, base_env=env)
+    rc, out, err = P.run(["git", "ls-remote", clean_url], timeout=P.GIT_TIMEOUT, env=env)
     if rc != 0:
         return None, _redact(err.strip())[:200]
     refs = {}
@@ -2244,16 +2334,17 @@ def verify(cfg, route_name=None, log_fn=None):
                 continue
             hub_refs = {r: v for r, v in hub_refs.items() if _tracked(r)}
             for tname, tgt in target_items:
-                checks.append((repo, name, hub_refs, tname, tgt.repo_url(repo)))
+                tenv = tgt.git_env() if hasattr(tgt, "git_env") else None
+                checks.append((repo, name, hub_refs, tname, tgt.repo_url(repo), tenv))
         if checks:
             probe_results = [None] * len(checks)
             workers = min(8, max(1, len(checks)))
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = {ex.submit(_refs_remote, url): idx
-                        for idx, (_repo, _nm, _hr, _tn, url) in enumerate(checks)}
+                futs = {ex.submit(_refs_remote, url, tenv): idx
+                        for idx, (_repo, _nm, _hr, _tn, url, tenv) in enumerate(checks)}
                 for f in as_completed(futs):
                     probe_results[futs[f]] = f.result()
-            for (_repo, name, hub_refs, tname, _url), (refs, err) in zip(
+            for (_repo, name, hub_refs, tname, _url, _tenv), (refs, err) in zip(
                     checks, probe_results):
                 if refs is None:
                     rows.append({"route": rname, "repo": name,

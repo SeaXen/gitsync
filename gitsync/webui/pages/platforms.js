@@ -138,7 +138,7 @@
       }).join("");
       tbl.innerHTML =
         '<div class="table-wrap" tabindex="0" role="region" aria-label="Configured platforms">' +
-        '<table><thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Auth</th><th>Repos</th><th>URL / path</th><th></th>' +
+        '<table><thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Auth</th><th>Repos</th><th>URL / path</th><th>Actions</th>' +
         "</tr></thead><tbody>" + rows + "</tbody></table></div>";
       tbl.querySelectorAll("button[data-act]").forEach(function (b) {
         b.addEventListener("click", function () { act(b.dataset.act, b.dataset.n, b); });
@@ -273,17 +273,18 @@
         f += G.field("SSH private key (optional)", '<input type="text" id="f-sshkey" name="ssh_key" spellcheck="false" placeholder="~/.ssh/id_ed25519" value="' +
           G.esc(val("f-sshkey", editing ? editing.ssh_key : "")) + '">', "Custom key file used when protocol is SSH");
       }
+      var addTrigger = actionRoot.querySelector("#add-btn");
+      if (addTrigger) addTrigger.classList.add("hide");
       fhost.innerHTML =
         '<section class="card mb"><div class="card-head"><h2 class="card-title">' +
         (editing ? "Edit " + G.esc(editing.name) : "Add platform") + "</h2>" +
-        '<div class="actions">' +
-        '<button class="btn sm" id="f-cancel" type="button">Cancel</button>' +
-        '<button class="btn sm primary" id="f-save" type="button">' + (editing ? "Save platform" : "Add platform") + "</button>" +
-        "</div></div>" +
-        '<div class="form-grid">' + f + "</div></section>";
+        '<button class="btn sm ghost" id="f-cancel" type="button">Cancel</button></div>' +
+        '<div class="form-grid">' + f + "</div>" +
+        '<div class="card-foot"><span class="muted u-fs12">Credentials are stored mode 0600 on disk and never returned to the browser.</span>' +
+        '<button class="btn sm primary" id="f-save" type="button">' + (editing ? "Save platform" : "Add platform") + "</button></div></section>";
       fhost.querySelector("#f-cancel").addEventListener("click", function () {
         state.showForm = false; state.editing = null; fhost.innerHTML = "";
-        host.querySelector("#add-btn").focus();
+        if (addTrigger) { addTrigger.classList.remove("hide"); addTrigger.focus(); }
       });
       if (!editing) {
         fhost.querySelector("#f-type").addEventListener("change", function (e) {
@@ -331,6 +332,8 @@
           d.test && !d.test.ok ? "warn" : "ok");
         state.showForm = false; state.editing = null;
         document.getElementById("form-host").innerHTML = "";
+        var addTrigger2 = actionRoot.querySelector("#add-btn");
+        if (addTrigger2) addTrigger2.classList.remove("hide");
         load(false);
       }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
     }

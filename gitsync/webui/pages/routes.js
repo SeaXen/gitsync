@@ -50,7 +50,7 @@
         '<button class="btn sm primary" id="add-btn" type="button">' + G.I.plus + '<span>Add route</span></button>';
       host.innerHTML =
         '<div id="add-host"></div>' +
-        '<div id="routes-host">' + G.loading() + '</div>' +
+        '<div id="routes-host" class="stack">' + G.loading() + '</div>' +
         '<div id="live-host"></div>';
     } else {
       host.innerHTML =
@@ -59,7 +59,7 @@
           '<div class="actions"><button class="btn sm primary" id="add-btn" type="button">' + G.I.plus + '<span>Add route</span></button></div>' +
         '</div>' +
         '<div id="add-host"></div>' +
-        '<div id="routes-host">' + G.loading() + '</div>' +
+        '<div id="routes-host" class="stack">' + G.loading() + '</div>' +
         '<div id="live-host"></div>';
     }
 
@@ -130,8 +130,8 @@
         '<div class="bar">' +
           '<div class="u-row8"><span class="route-title">' + G.esc(r.name) + "</span>" + chips(r) + "</div>" +
           '<div class="actions u-row6">' +
-            '<button class="btn sm" type="button" data-a="run" data-n="' + G.esc(r.name) + '">' + G.I.play + '<span>Run</span></button>' +
             '<button class="btn sm" type="button" data-a="dry" data-n="' + G.esc(r.name) + '">Dry run</button>' +
+            '<button class="btn sm" type="button" data-a="run" data-n="' + G.esc(r.name) + '">' + G.I.play + '<span>Run</span></button>' +
             '<button class="btn sm" type="button" data-a="manage" data-n="' + G.esc(r.name) + '">Targets</button>' +
             '<button class="btn sm" type="button" data-a="edit" data-n="' + G.esc(r.name) + '">Edit</button>' +
             '<button class="btn sm danger" type="button" data-a="del" data-n="' + G.esc(r.name) + '">Delete</button>' +

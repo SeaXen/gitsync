@@ -28,6 +28,7 @@
     info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
     box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/></svg>',
     theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
     download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
     plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
     refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
@@ -167,8 +168,10 @@
     }
     var elNode = document.createElement("div");
     elNode.className = "toast " + (kind || "");
+    elNode.title = "Click to dismiss";
     var ic = kind === "bad" ? I.alert : kind === "warn" ? I.info : I.check;
     elNode.innerHTML = ic + "<span>" + esc(msg) + "</span>";
+    elNode.addEventListener("click", function () { elNode.remove(); });
     host.appendChild(elNode);
     setTimeout(function () {
       elNode.style.opacity = "0"; elNode.style.transition = "opacity .25s";
@@ -296,11 +299,17 @@
 
   function setTheme(mode) {
     if (window.gitsyncTheme) window.gitsyncTheme.apply(mode, true);
+    var cur = themeMode();
+    var eff = (window.GITSYNC_THEME && window.GITSYNC_THEME.effective) ||
+      (document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark");
     var btn = document.getElementById("top-theme");
-    if (btn) btn.setAttribute("title", "Theme: " + THEME_LABEL[themeMode()] + " (click to change)");
+    if (btn) {
+      btn.innerHTML = eff === "light" ? I.moon : I.theme;
+      btn.setAttribute("title", "Theme: " + THEME_LABEL[cur] + " (click to change)");
+    }
     var sel = document.getElementById("s-apptheme");
-    if (sel) sel.value = themeMode();
-    return themeMode();
+    if (sel) sel.value = cur;
+    return cur;
   }
 
   function cycleTheme() {

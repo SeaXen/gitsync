@@ -992,6 +992,7 @@ class GitLabPlatform:
         # auth: "glab" uses the CLI for the API and a GIT_ASKPASS helper for
         # git, so the token never lands in a remote URL
         self.auth = cfg.get("auth") or "token"
+        self._cached_login = None
 
     def _api(self, path, method="GET", payload=None):
         # auth: "glab" shells out to the CLI instead of sending a token
@@ -1028,9 +1029,12 @@ class GitLabPlatform:
             return 200, out
 
     def user(self):
+        if self._cached_login:
+            return self._cached_login
         rc, out = self._api("/user")
         if isinstance(out, dict) and out.get("username"):
-            return out["username"]
+            self._cached_login = out["username"]
+            return self._cached_login
         return None
 
     def test(self):
@@ -1116,11 +1120,26 @@ class GitLabPlatform:
                                     % urllib.parse.quote(self.token, safe=""), 1)
         return http_url
 
+    def _project_path(self, repo):
+        """unencoded 'namespace/path' for this GitLab instance, or ''."""
+        rid = str(repo.get("id") or "") if isinstance(repo, dict) else ""
+        curl = str(repo.get("clone_url") or "") if isinstance(repo, dict) else ""
+        host = urllib.parse.urlparse(self.url).netloc
+        if host and host in curl and "/" in rid:
+            return rid
+        name = repo["name"] if isinstance(repo, dict) else str(repo)
+        path = gitlab_path(name)
+        owner = self.owner or (self.user() or "")
+        if owner:
+            return "%s/%s" % (owner, path)
+        if "/" in rid:
+            return rid
+        return ""
+
     def repo_url(self, repo):
         """expected URL without creating anything (read-only probing)"""
-        owner = self.owner or (self.user() or "")
-        return self._url_with_token("%s/%s/%s.git" % (self.url, owner,
-                                                      gitlab_path(repo["name"])))
+        proj = self._project_path(repo) or gitlab_path(repo["name"])
+        return self._url_with_token("%s/%s.git" % (self.url, proj))
 
     def prepare_push(self, repo, push_url):
         """Enable force-push on protected branches.
@@ -1167,11 +1186,10 @@ class GitLabPlatform:
         return False, _api_error(out)
 
     def _project_id(self, repo):
-        """numeric project id, or 'owner%2Fpath' for API paths"""
-        path = gitlab_path(repo["name"])
-        owner = self.owner
-        if owner:
-            return urllib.parse.quote("%s/%s" % (owner, path), safe="")
+        """'owner%2Fpath' for API paths (supports auto-detected owner & subgroups)"""
+        proj = self._project_path(repo)
+        if proj:
+            return urllib.parse.quote(proj, safe="")
         return None
 
     def delete_repo(self, repo):
@@ -1185,8 +1203,7 @@ class GitLabPlatform:
         is marked) removes it now, which is what "permanently delete" has to
         mean here.
         """
-        path = gitlab_path(repo["name"])
-        proj = "%s/%s" % (self.owner, path) if self.owner else path
+        proj = self._project_path(repo) or gitlab_path(repo["name"])
         quoted = urllib.parse.quote(proj, safe="")
         rc, out = self._api("/projects/%s" % quoted, "DELETE")
         if rc not in (202, 204, 200):
@@ -1937,26 +1954,46 @@ class LocalPlatform:
         return []
 
     def set_default_branch(self, repo, branch):
-        """point bare repo HEAD at *branch* so pruning the old branch works."""
+        """point repo HEAD at *branch* so pruning the old branch works."""
         if not branch:
             return False, "empty branch name"
-        path = os.path.join(self.path, _fs_unique(repo["name"]) + ".git")
+        try:
+            path = (self.repo_url(repo) if isinstance(repo, dict)
+                    else self._contained(_fs_unique(str(repo)) + ".git"))
+        except ValueError as e:
+            return False, str(e)[:120]
+        if not os.path.isdir(path):
+            return False, "repository folder missing"
         ref = "refs/heads/" + branch
         rc, _, _ = run(["git", "-C", path, "rev-parse", "--verify", "--quiet",
                         ref], timeout=30)
         if rc != 0:
             return False, "branch %s missing" % branch
-        rc2, _, err2 = run(["git", "-C", path, "symbolic-ref", "HEAD", ref],
-                           timeout=30)
+        if os.path.isdir(os.path.join(path, ".git")):
+            rc2, _, err2 = run(["git", "-C", path, "checkout", branch],
+                               timeout=30)
+        else:
+            rc2, _, err2 = run(["git", "-C", path, "symbolic-ref", "HEAD", ref],
+                               timeout=30)
         if rc2 == 0:
             return True, ""
         return False, _short_text(err2)
 
     def delete_repo(self, repo):
-        """remove the bare folder for a repo. Opt-in only (see
+        """remove the local folder for a repo. Opt-in only (see
         sync.prune_repos) — this is the most destructive of the four."""
         import stat
-        path = os.path.join(self.path, _fs_unique(repo["name"]) + ".git")
+        if not self.path:
+            return False, "local platform has no path configured"
+        try:
+            path = (self.repo_url(repo) if isinstance(repo, dict)
+                    else self._contained(_fs_unique(str(repo)) + ".git"))
+            root = os.path.realpath(self.path)
+            real = os.path.realpath(path)
+            if real == root or not real.startswith(root + os.sep):
+                return False, "path escapes local platform root"
+        except ValueError as e:
+            return False, str(e)[:120]
         if not os.path.isdir(path):
             return True, ""                     # already gone
         def _onerror(func, p, _exc):
@@ -2010,6 +2047,7 @@ class BitbucketPlatform:
         self.url = (cfg.get("url") or "https://api.bitbucket.org").rstrip("/")
         self.owner = cfg.get("owner") or ""      # workspace
         self.token = cfg.get("token") or _env_token(name, "BITBUCKET_TOKEN")
+        self._cached_login = None
 
     def _api(self, path, method="GET", payload=None):
         return _http(method, self.url + "/2.0" + path, token=self.token,
@@ -2035,9 +2073,12 @@ class BitbucketPlatform:
         return ssh_git_env(self.cfg)
 
     def user(self):
+        if self._cached_login:
+            return self._cached_login
         rc, out = self._api("/user")
         if isinstance(out, dict) and out.get("username"):
-            return out["username"]
+            self._cached_login = out["username"]
+            return self._cached_login
         return None
 
     def test(self):

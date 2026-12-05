@@ -519,15 +519,16 @@
         var workBadge = r.working ? ' <span class="badge ' + (r.dirty ? "warn" : "muted") + '">' + (r.dirty ? "working (dirty)" : "working") + "</span>" : "";
         var mir = r.mirrored
           ? '<span class="badge ok">mirrored</span>'
-          : '<span class="badge muted">not mirrored</span>';
+          : (r.local_ready ? '<span class="badge ok">local</span>' : '<span class="badge muted">not mirrored</span>');
         var commitInfo = r.last_commit
           ? '<span class="sha-pill">' + G.esc(r.last_commit) + '</span>' +
             (r.last_commit_at ? '<span>' + G.esc(G.agoIso(r.last_commit_at)) + "</span>" : "")
           : "";
         var branchInfo = r.default_branch ? '<span class="mono">' + G.esc(r.default_branch) + "</span>" : "";
-        var zipBtn = r.mirrored
+        var canDownload = !!(r.mirrored || r.local_ready);
+        var zipBtn = canDownload
           ? '<a class="btn sm" href="/api/repos/archive?platform=' + encodeURIComponent(state.platform) +
-            "&repo=" + encodeURIComponent(r.name) + '" title="Download ZIP snapshot from mirror hub" aria-label="Download ZIP for ' + G.esc(r.name) + '">' +
+            "&repo=" + encodeURIComponent(r.name) + '" title="Download ZIP snapshot" aria-label="Download ZIP for ' + G.esc(r.name) + '">' +
             G.I.download + (state.compact ? "" : "<span>ZIP</span>") + "</a>"
           : "";
         return '<div class="repo-row">' +
@@ -589,12 +590,24 @@
   }
 
   // ---- Repository Git Workbench ----
+  function setWorkbenchChrome(open) {
+    ["r-create-toggle", "r-quick-toggle", "r-subtabs", "r-create-panel", "r-quick-panel"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      if (open) el.classList.add("hide");
+      else if (id === "r-create-toggle" || id === "r-quick-toggle" || id === "r-subtabs") {
+        el.classList.remove("hide");
+      }
+    });
+  }
+
   function closeWorkbench() {
     state.wb = null;
     var wb = document.getElementById("r-workbench");
     var main = document.getElementById("r-browse-main");
     if (wb) { wb.classList.add("hide"); wb.innerHTML = ""; }
     if (main) main.classList.remove("hide");
+    setWorkbenchChrome(false);
   }
 
   function openWorkbench(repoName, tab) {
@@ -606,6 +619,7 @@
       path: "",
       info: null
     };
+    setWorkbenchChrome(true);
     document.getElementById("r-browse-main").classList.add("hide");
     var wb = document.getElementById("r-workbench");
     wb.classList.remove("hide");
@@ -842,6 +856,18 @@
     loadTree();
   }
 
+  function wbActionToast(res, okMsg) {
+    var results = (res && res.results) || [];
+    var bad = results.filter(function (x) { return !x.ok; });
+    if (bad.length) {
+      var detail = bad.map(function (x) { return x.platform + ": " + (x.message || "failed"); }).join("; ");
+      G.toast(detail, bad.length === results.length && !res.ok ? "bad" : "warn");
+      return false;
+    }
+    G.toast(okMsg, "ok");
+    return true;
+  }
+
   function renderWbRefs(body, w) {
     var d = w.info;
     if (!d.mirrored) {
@@ -926,8 +952,8 @@
       G.busy(this, function () {
         return G.api("POST", "/api/repos/branch", {
           platform: w.platform, repo: w.repo, action: "create", branch: br, from: from, push: push
-        }).then(function () {
-          G.toast("Branch '" + br + "' created", "ok");
+        }).then(function (res) {
+          wbActionToast(res, "Branch '" + br + "' created");
           refreshWorkbench();
         }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
       });
@@ -942,8 +968,8 @@
       G.busy(this, function () {
         return G.api("POST", "/api/repos/tag", {
           platform: w.platform, repo: w.repo, action: "create", tag: tg, target: target, message: msg, push: push
-        }).then(function () {
-          G.toast("Tag '" + tg + "' created", "ok");
+        }).then(function (res) {
+          wbActionToast(res, "Tag '" + tg + "' created");
           refreshWorkbench();
         }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
       });
@@ -956,8 +982,8 @@
         var run = function () {
           return G.api("POST", "/api/repos/branch", {
             platform: w.platform, repo: w.repo, action: act, branch: br, push: true
-          }).then(function () {
-            G.toast("Branch " + br + ": " + act, "ok");
+          }).then(function (res) {
+            wbActionToast(res, "Branch " + br + ": " + act);
             refreshWorkbench();
           }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
         };
@@ -981,8 +1007,8 @@
         var run = function () {
           return G.api("POST", "/api/repos/tag", {
             platform: w.platform, repo: w.repo, action: act, tag: tg, push: true
-          }).then(function () {
-            G.toast("Tag " + tg + ": " + act, "ok");
+          }).then(function (res) {
+            wbActionToast(res, "Tag " + tg + ": " + act);
             refreshWorkbench();
           }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
         };
@@ -1179,10 +1205,14 @@
         if (!typed) return;
         G.api("POST", "/api/repos/delete", {
           platform: w.platform, repo: w.repo, targets: targets, delete_hub: delHub
-        }).then(function () {
-          G.toast("Repository deleted", "ok");
-          closeWorkbench();
-          loadRepos(true);
+        }).then(function (res) {
+          if (wbActionToast(res, "Repository deleted")) {
+            closeWorkbench();
+            loadRepos(true);
+          } else {
+            refreshWorkbench();
+            loadRepos(true);
+          }
         }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
       });
     });
@@ -1563,12 +1593,21 @@
     }
 
     function resolveWith(winner, targets) {
-      G.api("POST", "/api/repos/resolve-conflict", {
-        route: d.route, repo: repoName, winner: winner, targets: targets
+      return G.api("POST", "/api/repos/resolve-conflict", {
+        route: d.route, repo: repoName, winner: winner, targets: targets || []
       }).then(function (res) {
-        G.toast(res.ok ? ("Synced " + repoName + " from " + winner) : ("Partial: " + res.detail), res.ok ? "ok" : "warn");
-        dlg.close();
-        runCompare(null, { silent: true });
+        if (res.ok) {
+          G.toast("Synced " + repoName + " from " + winner, "ok");
+          dlg.close();
+          runCompare(null, { silent: true });
+        } else {
+          G.toast((res.status === "partial" ? "Partial: " : "Failed: ") + (res.detail || res.status || "sync failed"),
+                  res.status === "partial" ? "warn" : "bad");
+          if (res.status === "partial") {
+            dlg.close();
+            runCompare(null, { silent: true });
+          }
+        }
       }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
     }
 
@@ -1578,7 +1617,7 @@
     var keepTgt = dlg.querySelector("#gs-res-keep-tgt");
     if (keepTgt) {
       keepTgt.addEventListener("click", function () {
-        G.busy(this, function () { return resolveWith(tgtName, [d.source]); });
+        G.busy(this, function () { return resolveWith(tgtName, null); });
       });
     }
   }

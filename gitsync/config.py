@@ -223,10 +223,16 @@ def load_config():
         else:
             saved = None
     if isinstance(saved, dict):
-        # shallow-merge top level keys
+        # shallow-merge top level keys, preserving nested settings defaults
         for k, v in saved.items():
             if k == "settings" and isinstance(v, dict):
-                cfg["settings"].update(v)
+                merged_s = dict(v)
+                for subk in ("notify", "hooks", "repo_meta"):
+                    if isinstance(v.get(subk), dict) and isinstance(cfg["settings"].get(subk), dict):
+                        sub = dict(cfg["settings"][subk])
+                        sub.update(v[subk])
+                        merged_s[subk] = sub
+                cfg["settings"].update(merged_s)
             else:
                 cfg[k] = v
     return cfg

@@ -833,15 +833,18 @@ def _head_probe(plat, repo):
     """
     name = repo["name"]
     if plat.ptype == "local":
-        path = os.path.join(plat.path, P._fs_safe(name) + ".git")
+        try:
+            path = plat.repo_url(repo)
+        except Exception:
+            path = os.path.join(plat.path, P._fs_safe(name) + ".git")
         if not os.path.isdir(path):
             return None, None                     # definitively not here
-        rc, out, _ = P.run(["git", "rev-parse", "--verify", "HEAD"],
-                           cwd=path, timeout=30)
+        rc, out, _ = P.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"],
+                           timeout=30)
         if rc == 0 and out.strip():
             return out.strip(), None
-        rc, out, _ = P.run(["git", "for-each-ref", "--format=%(objectname)",
-                            "refs/heads/"], cwd=path, timeout=30)
+        rc, out, _ = P.run(["git", "-C", path, "for-each-ref", "--format=%(objectname)",
+                            "refs/heads/"], timeout=30)
         if rc == 0 and out.strip():
             return out.strip().splitlines()[0], None
         if rc == 0:
@@ -851,7 +854,14 @@ def _head_probe(plat, repo):
     # target probe the source and report a false "in sync") and never
     # ensure_repo (a read-only check must not create repositories)
     url = plat.repo_url(repo)
-    rc, out, err = P.run(["git", "ls-remote", url, "HEAD"], timeout=120)
+    clean_url, user, token = SYNC.split_url_auth(url)
+    env = plat.git_env() if hasattr(plat, "git_env") else None
+    if token or (env and "GIT_ASKPASS" in env):
+        env = SYNC.askpass_env(user, token, base_env=env)
+    run_kw = {"timeout": 120}
+    if env is not None:
+        run_kw["env"] = env
+    rc, out, err = P.run(["git", "ls-remote", clean_url, "HEAD"], **run_kw)
     if rc == 0:
         # empty output with a clean exit is the one reliable "not there"
         return (out.split("\t")[0] or None), None
@@ -887,13 +897,14 @@ def compare_matrix(cfg, route, log=None):
     say("route %s: %d repos × %d sites" % (route.get("name"), len(names),
                                            len(targets) + 1))
 
-    def head(plat, repo):
+    def head(plat, repo_item):
         """probe twice: the first pass is a burst, and a rate-limited
         ls-remote returns nothing — which would otherwise read as a repo
         that is not on the site at all."""
         err = None
+        rdict = repo_item if isinstance(repo_item, dict) else {"name": str(repo_item)}
         for attempt in range(2):
-            sha, err = _head_probe(plat, {"name": repo})
+            sha, err = _head_probe(plat, rdict)
             if not err:
                 return sha, None
             time.sleep(1.0 + attempt)
@@ -904,10 +915,10 @@ def compare_matrix(cfg, route, log=None):
     errs = [{} for _ in range(len(names))]
     with _cf.ThreadPoolExecutor(max_workers=min(12, max(1, len(names)))) as ex:
         futs = {}
-        for i, n in enumerate(names):
-            futs[ex.submit(head, source, n)] = ("src", i)
+        for i, r_item in enumerate(repos):
+            futs[ex.submit(head, source, r_item)] = ("src", i)
             for tname, tplat in targets.items():
-                futs[ex.submit(head, tplat, n)] = (tname, i)
+                futs[ex.submit(head, tplat, r_item)] = (tname, i)
         done = 0
         for f in _cf.as_completed(futs):
             kind, i = futs[f]
@@ -1042,25 +1053,8 @@ def cmd_compare(args):
 
 def _head_of(plat, repo):
     """resolve a repo HEAD sha on a platform (best effort)"""
-    name = repo["name"]
-    if plat.ptype == "local":
-        path = os.path.join(plat.path, P._fs_safe(name) + ".git")
-        rc, out, _ = P.run(["git", "rev-parse", "--verify", "HEAD"],
-                           cwd=path, timeout=30)
-        if rc == 0 and out.strip():
-            return out.strip()
-        # HEAD may reference an unborn branch (git init defaults to master)
-        rc, out, _ = P.run(["git", "for-each-ref", "--format=%(objectname)",
-                            "refs/heads/"], cwd=path, timeout=30)
-        if rc == 0 and out.strip():
-            return out.strip().splitlines()[0]
-        return None
-    # the platform's own URL, never the source's clone_url (which made every
-    # target probe the source and report a false "in sync") and never
-    # ensure_repo (a read-only check must not create repositories)
-    url = plat.repo_url(repo)
-    rc, out, _ = P.run(["git", "ls-remote", url, "HEAD"], timeout=120)
-    return out.split("\t")[0] if out else None
+    sha, _err = _head_probe(plat, repo)
+    return sha
 
 
 def cmd_repos(args):
@@ -1205,18 +1199,15 @@ def cmd_git(args):
     repo = args.repo
     if act in ("pause", "resume", "category"):
         if act == "pause":
-            C.set_repo_meta(cfg, repo, paused=True)
-            C.save_config(cfg)
+            C.update(lambda d: C.set_repo_meta(d, repo, paused=True))
             print("paused scheduled sync for %s" % repo)
             return 0
         if act == "resume":
-            C.set_repo_meta(cfg, repo, paused=False)
-            C.save_config(cfg)
+            C.update(lambda d: C.set_repo_meta(d, repo, paused=False))
             print("resumed scheduled sync for %s" % repo)
             return 0
         cat = (args.category if args.category is not None else (args.message or "")).strip()
-        C.set_repo_meta(cfg, repo, category=cat)
-        C.save_config(cfg)
+        C.update(lambda d: C.set_repo_meta(d, repo, category=cat))
         print("category for %s: %s" % (repo, cat or "(cleared)"))
         return 0
     pname = args.platform
@@ -1228,83 +1219,113 @@ def cmd_git(args):
         return 2
     pcfg = C.platform(cfg, pname)
     plat = P.make(pname, pcfg)
+    rm = C.repo_meta(cfg, repo)
+    robj = {"name": repo, "id": repo}
+    if rm.get("category"):
+        robj["category"] = rm["category"]
     if act == "repair":
-        repo_path = plat.repo_url({"name": repo, "id": repo})
+        repo_path = plat.repo_url(robj)
         if not os.path.isdir(os.path.join(repo_path, ".git")):
             print("no working checkout found at %s" % repo_path)
             return 2
-        res = GI.working_repair(repo_path, backup=not args.no_backup)
+        try:
+            res = GI.working_repair(repo_path, backup=not args.no_backup)
+        except (ValueError, RuntimeError, OSError) as e:
+            print("error: %s" % e)
+            return 1
         print(res["output"])
         return 0
     if act == "create":
-        url = plat.create_repo(repo, private=not args.public,
-                               description=args.description or "",
-                               default_branch=args.default_branch or "main",
-                               auto_init=not args.empty)
+        try:
+            url = plat.create_repo(repo, private=not args.public,
+                                   description=args.description or "",
+                                   default_branch=args.default_branch or "main",
+                                   auto_init=not args.empty)
+        except Exception as e:
+            print("error: %s" % SYNC._redact(str(e)))
+            return 1
         print("created %s on %s: %s" % (repo, pname, SYNC._redact(url or "")))
         return 0
-    robj = {"name": repo, "id": repo}
-    hub = SYNC.mirror_path(robj, plat.ptype)
+    hub = SYNC.find_hub_mirror(cfg, pname, robj, plat.ptype) or SYNC.mirror_path(robj, plat.ptype)
     if not os.path.isdir(hub) and plat.ptype == "local":
         hub = plat.repo_url(robj)
-    if act == "refs":
-        info = GI.list_refs(hub)
-        print("default: %s" % (info["default_branch"] or "-"))
-        for b in info["branches"]:
-            print("  branch %-22s %s %s" % (b["name"], b["short"], b["subject"][:50]))
-        for t in info["tags"]:
-            print("  tag    %-22s %s %s" % (t["name"], t["short"], t["subject"][:50]))
-        return 0
-    if act == "fsck":
-        res = GI.fsck(hub)
-        print(res["output"])
-        return 0 if res["ok"] else 1
-    if act == "bundle-export":
-        data = GI.bundle_bytes(hub)
-        out_path = args.file or (repo + ".bundle")
-        with open(out_path, "wb") as f:
-            f.write(data)
-        print("wrote %s (%d bytes)" % (out_path, len(data)))
-        return 0
-    if act == "bundle-import":
-        if not args.file:
-            print("bundle-import requires --file PATH")
-            return 2
-        with open(args.file, "rb") as f:
-            res = GI.bundle_import(hub, f.read())
-        print("imported %d ref(s) into %s" % (res["refs"], hub))
-        return 0
-    if act == "branch":
-        if not args.ref:
-            print("branch requires --ref NAME")
-            return 2
-        if args.delete:
-            GI.delete_branch(hub, args.ref)
-            if args.push:
-                GI.push_ref(plat, robj, hub, ":refs/heads/" + args.ref)
-            print("deleted branch %s" % args.ref)
-        else:
-            GI.create_branch(hub, args.ref, start_point=args.target or "HEAD")
-            if args.push:
-                GI.push_ref(plat, robj, hub, "refs/heads/%s:refs/heads/%s" % (args.ref, args.ref))
-            print("created branch %s" % args.ref)
-        return 0
-    if act == "tag":
-        if not args.ref:
-            print("tag requires --ref NAME")
-            return 2
-        if args.delete:
-            GI.delete_tag(hub, args.ref)
-            if args.push:
-                GI.push_ref(plat, robj, hub, ":refs/tags/" + args.ref)
-            print("deleted tag %s" % args.ref)
-        else:
-            GI.create_tag(hub, args.ref, target=args.target or "HEAD",
-                          message=args.message or "")
-            if args.push:
-                GI.push_ref(plat, robj, hub, "refs/tags/%s:refs/tags/%s" % (args.ref, args.ref))
-            print("created tag %s" % args.ref)
-        return 0
+    if not os.path.isdir(hub) and act != "bundle-import":
+        print("repository '%s' is not mirrored in the local hub yet — run: gitsync mirror %s" % (repo, repo))
+        return 1
+    try:
+        if act == "refs":
+            info = GI.list_refs(hub)
+            print("default: %s" % (info["default_branch"] or "-"))
+            for b in info["branches"]:
+                print("  branch %-22s %s %s" % (b["name"], b["short"], b["subject"][:50]))
+            for t in info["tags"]:
+                print("  tag    %-22s %s %s" % (t["name"], t["short"], t["subject"][:50]))
+            return 0
+        if act == "fsck":
+            res = GI.fsck(hub)
+            print(res["output"])
+            return 0 if res["ok"] else 1
+        if act == "bundle-export":
+            data = GI.bundle_bytes(hub)
+            out_path = args.file or (repo + ".bundle")
+            with open(out_path, "wb") as f:
+                f.write(data)
+            print("wrote %s (%d bytes)" % (out_path, len(data)))
+            return 0
+        if act == "bundle-import":
+            if not args.file:
+                print("bundle-import requires --file PATH")
+                return 2
+            with open(args.file, "rb") as f:
+                res = GI.bundle_import(hub, f.read())
+            print("imported %d ref(s) into %s" % (res["refs"], hub))
+            return 0
+        if act == "branch":
+            if not args.ref:
+                print("branch requires --ref NAME")
+                return 2
+            if args.delete:
+                GI.delete_branch(hub, args.ref)
+                if args.push:
+                    ok_p, msg_p = GI.push_ref(plat, robj, hub, ":refs/heads/" + args.ref)
+                    if not ok_p:
+                        print("push failed on %s: %s" % (pname, msg_p))
+                        return 1
+                print("deleted branch %s" % args.ref)
+            else:
+                GI.create_branch(hub, args.ref, start_point=args.target or "HEAD")
+                if args.push:
+                    ok_p, msg_p = GI.push_ref(plat, robj, hub, "refs/heads/%s:refs/heads/%s" % (args.ref, args.ref))
+                    if not ok_p:
+                        print("push failed on %s: %s" % (pname, msg_p))
+                        return 1
+                print("created branch %s" % args.ref)
+            return 0
+        if act == "tag":
+            if not args.ref:
+                print("tag requires --ref NAME")
+                return 2
+            if args.delete:
+                GI.delete_tag(hub, args.ref)
+                if args.push:
+                    ok_p, msg_p = GI.push_ref(plat, robj, hub, ":refs/tags/" + args.ref)
+                    if not ok_p:
+                        print("push failed on %s: %s" % (pname, msg_p))
+                        return 1
+                print("deleted tag %s" % args.ref)
+            else:
+                GI.create_tag(hub, args.ref, target=args.target or "HEAD",
+                              message=args.message or "")
+                if args.push:
+                    ok_p, msg_p = GI.push_ref(plat, robj, hub, "refs/tags/%s:refs/tags/%s" % (args.ref, args.ref))
+                    if not ok_p:
+                        print("push failed on %s: %s" % (pname, msg_p))
+                        return 1
+                print("created tag %s" % args.ref)
+            return 0
+    except (ValueError, RuntimeError, OSError) as e:
+        print("error: %s" % e)
+        return 1
     return 2
 
 
@@ -2565,11 +2586,13 @@ def cmd_notify(args):
         print("email settings saved")
         return 0
     url, on = NT._settings(cfg)
+    surl = NT._slack(cfg)
     tok, chat = NT._telegram(cfg)
     nurl, ntok = NT._ntfy(cfg)
     wh = NT._webhook(cfg)
     smtp = NT._smtp(cfg)
     print("discord webhook : %s" % ("configured" if url else "NOT configured"))
+    print("slack webhook   : %s" % ("configured" if surl else "NOT configured"))
     print("telegram        : %s" % ("configured" if (tok and chat)
                                     else "NOT configured"))
     print("ntfy            : %s" % ("configured" if nurl else "NOT configured"))
@@ -2584,6 +2607,7 @@ def cmd_notify(args):
     if not NT.channels(cfg):
         print("\nset one with:")
         print("  gitsync notify --set-url https://discord.com/api/webhooks/...")
+        print("  gitsync notify --set-slack https://hooks.slack.com/services/...")
         print("  gitsync notify --set-telegram BOTTOKEN --chat-id 12345")
         print("  gitsync notify --set-ntfy https://ntfy.sh/my-topic")
         print("  gitsync notify --set-webhook https://example.com/hook")

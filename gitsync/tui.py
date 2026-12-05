@@ -1193,6 +1193,7 @@ def _edit_platform_screen(stdscr, name):
 
 NOTIFY_CHANNELS = [
     ("Discord", [("discord_webhook", "webhook URL", True)]),
+    ("Slack", [("slack_webhook", "webhook URL", True)]),
     ("Telegram", [("telegram_token", "bot token", True),
                   ("telegram_chat_id", "chat id", False)]),
     ("ntfy", [("ntfy_url", "topic url (https://ntfy.sh/<topic>)", False),
@@ -1329,7 +1330,7 @@ def notifications_screen(stdscr):
         safe_add(stdscr, row + 1, 2, "Notify on       : %s"
                  % n.get("on", "failure"), curses.A_BOLD)
         modal_footer(stdscr, h, w,
-                     " [D]iscord [T]elegram [N]tfy [W]ebhook [S]MTP "
+                     " [D]iscord [K]Slack [T]elegram [N]tfy [W]ebhook [S]MTP "
                      "[H]ook receiver [M]ode [Enter]test [B]ack ")
         commit_screen(stdscr)
         ch = stdscr.getch()
@@ -1353,10 +1354,10 @@ def notifications_screen(stdscr):
         if ch in (ord("h"), ord("H")):
             _webhooks_screen(stdscr, cfg)
             continue
-        for key, title in ((ord("d"), "Discord"), (ord("t"), "Telegram"),
-                           (ord("n"), "ntfy"), (ord("w"), "Webhook"),
-                           (ord("s"), "SMTP")):
-            if ch == key:
+        for key, title in ((ord("d"), "Discord"), (ord("k"), "Slack"),
+                           (ord("t"), "Telegram"), (ord("n"), "ntfy"),
+                           (ord("w"), "Webhook"), (ord("s"), "SMTP")):
+            if ch in (key, ord(chr(key).upper())):
                 fields = next(f for t, f in NOTIFY_CHANNELS if t == title)
                 _notify_channel_screen(stdscr, cfg, title, fields)
                 break
@@ -1466,10 +1467,8 @@ def load_repos(source=None, background=True):
         ptype = (C.platform(cfg, source) or {}).get("type") or "local"
 
         def _mirrored(r):
-            # the hub is mirrors/{type}/{id}.git now, so probing
-            # mirrors/{name}.git reported "-" for every mirrored repo
             try:
-                mp = SYNC.mirror_path(r, ptype)
+                mp = SYNC.find_hub_mirror(cfg, source, r, ptype)
             except Exception:
                 return False
             return bool(mp) and os.path.isdir(mp)
@@ -1691,7 +1690,7 @@ def repos_screen(stdscr, source=None):
                 else:
                     state["repo_sel"].add(name)
         elif ch in (ord("a"), ord("A")):
-            state["repo_sel"] = {n for n, _, _ in items}
+            state["repo_sel"] = {r[0] for r in items}
         elif ch in (ord("n"), ord("N")):
             state["repo_sel"] = set()
         elif ch == ord("/"):
@@ -4939,8 +4938,12 @@ def _tools_screen(stdscr):
          lambda: _suspend_run(stdscr, [sys.executable, "-m", "gitsync",
                                        "update"])),
         ("Uninstall", "remove the scheduler and the command",
-         lambda: _suspend_run(stdscr, [sys.executable, "-m", "gitsync",
-                                       "uninstall", "--yes"])),
+         lambda: (
+             _suspend_run(stdscr, [sys.executable, "-m", "gitsync",
+                                   "uninstall", "--yes"])
+             if (prompt_line(stdscr, " type 'uninstall' to remove gitsync: ")
+                 or "").strip() == "uninstall"
+             else flash("uninstall cancelled", 4))),
     ]
     menu(stdscr, "TOOLS", items,
          note="output streams on the dashboard log while the TUI stays "

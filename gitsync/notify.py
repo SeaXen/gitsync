@@ -528,6 +528,8 @@ def notify_test(cfg):
     for name in names:
         if name == "discord":
             ok = _send_discord(_settings(cfg)[0], title, fields, color="info")
+        elif name == "slack":
+            ok = _send_slack(_slack(cfg), title, fields, color="info")
         elif name == "telegram":
             ok = telegram_send(cfg, _telegram_text(title, fields))
         elif name == "ntfy":
