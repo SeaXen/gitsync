@@ -398,6 +398,8 @@ def create_tag(hub, name, target="HEAD", message=""):
     else:
         cmd += [t, sp]
     rc, _, err = _git(hub, cmd, timeout=15)
+    if rc != 0 and ("identity unknown" in (err or "").lower() or "auto-detect email" in (err or "").lower()):
+        rc, _, err = _git(hub, ["-c", "user.name=gitsync", "-c", "user.email=gitsync@localhost"] + cmd, timeout=15)
     if rc != 0:
         raise RuntimeError(SYNC._redact(err or "could not create tag"))
     return True
