@@ -334,13 +334,9 @@ def smtp_send(cfg, title, text):
         with smtplib.SMTP(smtp["host"], smtp["port"], timeout=TIMEOUT) as s:
             s.ehlo()
             if smtp["tls"]:
-                try:
-                    s.starttls()
-                    s.ehlo()
-                except smtplib.SMTPException:
-                    # a server on 25 without STARTTLS is still usable; do not
-                    # silently drop the mail just because TLS was unavailable
-                    pass
+                # Never silently downgrade to cleartext when STARTTLS is enabled.
+                s.starttls()
+                s.ehlo()
             if smtp["user"]:
                 s.login(smtp["user"], smtp["password"])
             s.send_message(msg)

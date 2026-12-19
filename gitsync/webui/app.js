@@ -40,7 +40,9 @@
     tag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.2"/></svg>',
     file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
     folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
-    code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'
+    code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
   };
 
   // Consolidated 5-workspace sidebar; deep-linked pages map to their workspace.
@@ -66,6 +68,7 @@
   var pages = {};
   var syncListeners = [];
   var _activeJob = null;
+  var _statusTimer = null;
   var pausedNow = false;
 
   function esc(s) {
@@ -155,7 +158,7 @@
   // ---- toast ----
   function toast(msg, kind) {
     if (msg === null || msg === undefined || msg === "") {
-      msg = kind === "bad" ? "Something went wrong" : "Done";
+      msg = kind === "bad" ? "Request failed — check Activity log for details" : "Done";
     }
     var host = document.getElementById("toast");
     if (!host) {
@@ -209,7 +212,7 @@
 
       dlg.innerHTML =
         '<div class="modal-head">' +
-          '<h1 class="modal-title" id="gs-modal-title">' + esc(title) + "</h1>" +
+          '<h2 class="modal-title" id="gs-modal-title">' + esc(title) + "</h2>" +
           '<button class="btn sm icon ghost" id="gs-modal-x" type="button" aria-label="Close">' + I.x + "</button>" +
         "</div>" +
         '<div class="modal-body" id="gs-modal-desc">' + esc(message) + "</div>" +
@@ -323,6 +326,7 @@
 
   // ---- keyboard shortcuts ----
   var SHORTCUTS = [
+    ["Ctrl+K", "open quick command palette"],
     ["?", "show keyboard shortcuts"],
     ["/", "focus search / filter box"],
     ["s", "sync now"],
@@ -387,7 +391,7 @@
 
     dlg.innerHTML =
       '<div class="modal-head">' +
-        '<h1 class="modal-title" id="gs-keys-title">User Guide &amp; Shortcuts</h1>' +
+        '<h2 class="modal-title" id="gs-keys-title">User Guide &amp; Shortcuts</h2>' +
         '<div class="modal-head-right">' +
           '<div id="gs-guide-tabs"></div>' +
           '<button class="btn sm icon ghost" id="gs-keys-x" type="button" aria-label="Close">' + I.x + "</button>" +
@@ -413,10 +417,131 @@
     dlg.showModal();
   }
 
+  function commandPalette() {
+    if (document.getElementById("gs-cmdk")) return;
+    var dlg = document.createElement("dialog");
+    dlg.id = "gs-cmdk";
+    dlg.className = "gs-dialog wide";
+    dlg.setAttribute("aria-label", "Quick command palette");
+    dlg.setAttribute("closedby", "any");
+    dlg.innerHTML =
+      '<div class="cmdk-box">' + I.search +
+        '<input type="search" id="gs-cmdk-q" aria-label="Search pages, routes, platforms, and actions" ' +
+        'placeholder="Jump to page, route, platform, or action…" autocomplete="off" spellcheck="false">' +
+        '<kbd>Esc</kbd></div>' +
+      '<div class="cmdk-list" id="gs-cmdk-list" role="listbox" aria-label="Commands"></div>' +
+      '<div class="cmdk-foot"><span>↑/↓ navigate · Enter run</span><span>gitsync command palette</span></div>';
+    document.body.appendChild(dlg);
+
+    var items = [
+      { label: "Overview", sub: "index.html", run: function () { location.href = "index.html"; } },
+      { label: "Repositories", sub: "repos.html", run: function () { location.href = "repos.html"; } },
+      { label: "Compare & Cleanup", sub: "repos.html#compare", run: function () { location.href = "repos.html#compare"; } },
+      { label: "Sync & Routes", sub: "routes.html", run: function () { location.href = "routes.html"; } },
+      { label: "Platforms & Accounts", sub: "platforms.html", run: function () { location.href = "platforms.html"; } },
+      { label: "Starred Repos", sub: "stars.html", run: function () { location.href = "stars.html"; } },
+      { label: "Run History & Analytics", sub: "history.html", run: function () { location.href = "history.html"; } },
+      { label: "Live Log", sub: "log.html", run: function () { location.href = "log.html"; } },
+      { label: "Settings & Schedule", sub: "settings.html", run: function () { location.href = "settings.html"; } },
+      { label: "Maintenance & Recovery", sub: "tools.html", run: function () { location.href = "tools.html"; } },
+      { label: "Run Sync now", sub: "action · s", run: function () { var b = document.getElementById("top-sync"); if (b) b.click(); } },
+      { label: "Run Dry run preview", sub: "action · d", run: function () { var b = document.getElementById("top-dry"); if (b) b.click(); } },
+      { label: "Toggle Pause / Resume", sub: "action · p", run: function () { var b = document.getElementById("top-pause"); if (b) b.click(); } },
+      { label: "Cycle Theme (Auto / Light / Dark)", sub: "action · t", run: function () { cycleTheme(); } },
+      { label: "Copy diagnostic bundle (redacted)", sub: "support", run: function () { copyDiagnosticBundle(); } },
+      { label: "Open User Guide & Shortcuts", sub: "help · ?", run: function () { shortcutsHelp(); } }
+    ];
+
+    var listEl = dlg.querySelector("#gs-cmdk-list");
+    var qEl = dlg.querySelector("#gs-cmdk-q");
+    var active = 0;
+    var filtered = items.slice();
+
+    function draw() {
+      var q = (qEl.value || "").trim().toLowerCase();
+      filtered = items.filter(function (it) {
+        return !q || it.label.toLowerCase().indexOf(q) >= 0 || it.sub.toLowerCase().indexOf(q) >= 0;
+      });
+      if (active >= filtered.length) active = 0;
+      if (!filtered.length) {
+        listEl.innerHTML = '<div class="muted u-py8 u-center u-fs125">No matching commands</div>';
+        return;
+      }
+      listEl.innerHTML = filtered.map(function (it, idx) {
+        return '<button class="cmdk-item' + (idx === active ? " on" : "") + '" type="button" role="option" ' +
+          'aria-selected="' + (idx === active ? "true" : "false") + '" data-ci="' + idx + '">' +
+          '<span>' + esc(it.label) + '</span><span class="cmdk-sub">' + esc(it.sub) + "</span></button>";
+      }).join("");
+      listEl.querySelectorAll(".cmdk-item").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var it = filtered[parseInt(b.getAttribute("data-ci"), 10)];
+          dlg.close("ok");
+          if (it && it.run) it.run();
+        });
+      });
+    }
+
+    qEl.addEventListener("input", function () { active = 0; draw(); });
+    qEl.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (filtered.length) { active = (active + 1) % filtered.length; draw(); }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (filtered.length) { active = (active - 1 + filtered.length) % filtered.length; draw(); }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        var it = filtered[active];
+        dlg.close("ok");
+        if (it && it.run) it.run();
+      }
+    });
+    dlg.addEventListener("close", function () { dlg.remove(); });
+    draw();
+    dlg.showModal();
+    qEl.focus();
+
+    api("GET", "/api/routes").then(function (d) {
+      (d.routes || []).forEach(function (r) {
+        items.push({
+          label: "Run route: " + r.name,
+          sub: (r.direction === "mesh" ? "mesh" : r.source + " → " + (r.targets || []).join(",")),
+          run: function () { startSync({ route: r.name }); }
+        });
+      });
+      if (dlg.open) draw();
+    }).catch(function () {});
+  }
+
+  function copyDiagnosticBundle() {
+    return api("GET", "/api/diagnostic-bundle").then(function (d) {
+      var text = JSON.stringify(d, null, 2);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text).then(function () {
+          toast("Diagnostic bundle copied to clipboard (secrets redacted)", "ok");
+        });
+      }
+      modalConfirm({
+        title: "Diagnostic bundle (redacted)",
+        message: text,
+        confirmText: "Close",
+        cancelText: null,
+        wide: true
+      });
+    }).catch(function (e) { toast(apiError(e), "bad"); });
+  }
+
   function wireShortcuts() {
     document.addEventListener("keydown", function (e) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        var openDlg = document.getElementById("gs-cmdk");
+        if (openDlg) openDlg.close();
+        else if (!document.querySelector("dialog[open]")) commandPalette();
+        return;
+      }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (isTyping(e) || document.querySelector("dialog[open], .modal-backdrop")) return;
+      if (isTyping(e) || document.querySelector("dialog[open]")) return;
       var k = e.key;
       if (k === "?") {
         e.preventDefault();
@@ -492,6 +617,69 @@
 
   function pct(done, total) {
     return total ? Math.min(100, Math.round(100 * done / total)) : 0;
+  }
+
+  function outcomeChart(points) {
+    if (!points || !points.length) return "";
+    var w = 480, h = 68, padL = 34, padR = 6, padT = 8, padB = 14;
+    var plotW = w - padL - padR, plotH = h - padT - padB;
+    var vals = points.map(function (p) { return p.elapsed_sec; }).filter(function (v) { return typeof v === "number" && !isNaN(v); });
+    var hi = vals.length ? Math.max.apply(null, vals) : 1;
+    if (hi <= 0) hi = 1;
+    var n = points.length;
+    var step = plotW / Math.max(1, n);
+    var barW = Math.max(4, Math.min(18, step - 3));
+    var bars = points.map(function (p, i) {
+      var x = padL + i * step + (step - barW) / 2;
+      var hasVal = typeof p.elapsed_sec === "number" && !isNaN(p.elapsed_sec);
+      var bh = hasVal ? Math.max(3, (p.elapsed_sec / hi) * plotH) : 6;
+      var y = padT + (plotH - bh);
+      var cls = hasVal ? ("bar-" + (p.outcome || "ok")) : "bar-null";
+      var tip = (p.finished_at || "Run") + " · " + (p.outcome || "ok") +
+        " · " + (hasVal ? p.elapsed_sec + "s" : "no duration") +
+        " (" + (p.ok || 0) + " ok, " + (p.failed || 0) + " failed)";
+      return '<rect class="' + cls + '" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) +
+        '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="2">' +
+        "<title>" + esc(tip) + "</title></rect>";
+    }).join("");
+    var midLbl = (hi / 2).toFixed(hi < 2 ? 1 : 0) + "s";
+    var hiLbl = hi.toFixed(hi < 2 ? 1 : 0) + "s";
+    return '<div class="spark-wrap"><svg class="spark-svg" viewBox="0 0 ' + w + " " + h +
+      '" role="img" aria-label="Sync run duration and outcome chart">' +
+      '<line class="grid" x1="' + padL + '" y1="' + padT + '" x2="' + (w - padR) + '" y2="' + padT + '"/>' +
+      '<line class="grid" x1="' + padL + '" y1="' + (padT + plotH / 2) + '" x2="' + (w - padR) + '" y2="' + (padT + plotH / 2) + '"/>' +
+      '<line class="grid" x1="' + padL + '" y1="' + (padT + plotH) + '" x2="' + (w - padR) + '" y2="' + (padT + plotH) + '"/>' +
+      '<text class="axis" x="2" y="' + (padT + 4) + '">' + esc(hiLbl) + "</text>" +
+      '<text class="axis" x="2" y="' + (padT + plotH / 2 + 3) + '">' + esc(midLbl) + "</text>" +
+      '<text class="axis" x="2" y="' + (padT + plotH + 2) + '">0s</text>' +
+      '<text class="axis" x="' + padL + '" y="' + (h - 2) + '">oldest</text>' +
+      '<text class="axis" x="' + (w - padR - 32) + '" y="' + (h - 2) + '">latest</text>' +
+      bars + "</svg>" +
+      '<div class="chart-legend">' +
+        '<span><i class="ok"></i>OK</span>' +
+        '<span><i class="warn"></i>Partial</span>' +
+        '<span><i class="bad"></i>Failed / Blocked</span>' +
+        '<span><i class="dry"></i>Dry run</span>' +
+      "</div></div>";
+  }
+
+  function barList(items) {
+    if (!items || !items.length) return "";
+    var max = Math.max.apply(null, items.map(function (it) { return Number(it.value) || 0; })) || 1;
+    return '<div class="bar-list">' + items.map(function (it) {
+      var w = Math.max(2, Math.min(100, Math.round(100 * (Number(it.value) || 0) / max)));
+      var cls = it.tone ? " " + it.tone : "";
+      return '<div class="bar-row">' +
+        '<div class="bar-row-head"><span class="mono truncate">' + esc(it.label) + '</span>' +
+        '<span class="mono muted nowrap">' + esc(it.right || "") + "</span></div>" +
+        '<div class="bar-track"><div class="bar-fill' + cls + '" data-bar-w="' + w + '"></div></div></div>';
+    }).join("") + "</div>";
+  }
+
+  function applyBarWidths(root) {
+    (root || document).querySelectorAll("[data-bar-w]").forEach(function (el) {
+      el.style.width = el.getAttribute("data-bar-w") + "%";
+    });
   }
 
   function svgSpark(vals) {
@@ -595,13 +783,29 @@
         var cnt = (t.count !== undefined && t.count !== null)
           ? '<span class="tab-count">' + esc(t.count) + "</span>" : "";
         return '<button class="subtab' + (on ? " on" : "") + '" type="button" role="tab" aria-selected="' +
-          (on ? "true" : "false") + '" data-tab="' + esc(t.id) + '">' +
+          (on ? "true" : "false") + '" tabindex="' + (on ? "0" : "-1") + '" data-tab="' + esc(t.id) + '">' +
           (t.icon && I[t.icon] ? I[t.icon] : "") + "<span>" + esc(t.label) + "</span>" + cnt + "</button>";
       }).join("") + "</div>";
-    host.querySelectorAll(".subtab").forEach(function (btn) {
+    var btns = Array.prototype.slice.call(host.querySelectorAll(".subtab"));
+    btns.forEach(function (btn, idx) {
       btn.addEventListener("click", function () {
         var id = btn.getAttribute("data-tab");
         if (onChange) onChange(id);
+      });
+      btn.addEventListener("keydown", function (e) {
+        var next = -1;
+        if (e.key === "ArrowRight") next = (idx + 1) % btns.length;
+        else if (e.key === "ArrowLeft") next = (idx - 1 + btns.length) % btns.length;
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = btns.length - 1;
+        if (next >= 0) {
+          e.preventDefault();
+          var targetBtn = btns[next];
+          var nid = targetBtn.getAttribute("data-tab");
+          if (onChange) onChange(nid);
+          var focused = host.querySelector('.subtab[data-tab="' + nid + '"]');
+          if (focused) focused.focus();
+        }
       });
     });
   }
@@ -649,6 +853,7 @@
     var btn = document.createElement("button");
     btn.type = "button";
     btn.className = "gs-sel-btn";
+    btn.setAttribute("role", "combobox");
     btn.setAttribute("aria-haspopup", "listbox");
     btn.setAttribute("aria-expanded", "false");
     var valSpan = document.createElement("span");
@@ -711,6 +916,7 @@
     }
 
     var mo = new MutationObserver(function () {
+      if (!sel.isConnected) { mo.disconnect(); return; }
       syncLabel();
       if (menu) buildOptions();
     });
@@ -969,6 +1175,7 @@
   function showLogin() {
     if (document.body.dataset.login) return;
     document.body.dataset.login = "1";
+    if (_statusTimer) { clearInterval(_statusTimer); _statusTimer = null; }
     var app = document.getElementById("app");
     app.innerHTML =
       '<div class="login-wrap"><div class="login">' +
@@ -989,20 +1196,34 @@
       html = field("Username", '<input type="text" id="lu" name="username" ' +
         'autocomplete="username" spellcheck="false" placeholder="' +
         esc((info.username || "admin")) + '">') +
-        field("Password", '<input type="password" id="lp" name="password" ' +
-        'autocomplete="current-password" spellcheck="false" placeholder="Password">') +
+        field("Password", '<div class="pw-wrap"><input type="password" id="lp" name="password" ' +
+        'autocomplete="current-password" spellcheck="false" placeholder="Password">' +
+        '<button type="button" class="pw-eye" data-eye="lp" aria-label="Show password">Show</button></div>') +
         '<button class="btn primary u-w100" id="loginbtn" type="submit">Sign in</button>' +
-        '<p class="muted mt u-fs125 u-center">' +
+        '<p class="muted mt u-fs125 u-textleft">' +
         '<button class="btn ghost sm" id="use-token" type="button">Use access token instead</button></p>';
     } else {
-      html = field("Access token", '<input type="password" id="tok" name="token" ' +
-        'autocomplete="current-password" spellcheck="false" placeholder="paste the token…">') +
-        '<button class="btn primary u-w100" id="loginbtn" type="submit">Sign in</button>' +
-        '<p class="muted mt u-fs125 u-center">' +
+      html = field("Access token", '<div class="pw-wrap"><input type="password" id="tok" name="token" ' +
+        'autocomplete="current-password" spellcheck="false" placeholder="paste the token…">' +
+        '<button type="button" class="pw-eye" data-eye="tok" aria-label="Show token">Show</button></div>') +
+        '<p class="u-hint u-fs12">Token file: <code>~/.local/share/gitsync/web.token</code> (or run <code>gitsync web --token</code>).</p>' +
+        '<button class="btn primary u-w100 u-mt8" id="loginbtn" type="submit">Sign in</button>' +
+        '<p class="muted mt u-fs125 u-textleft">' +
         "After signing in, set a username and password in Settings.</p>";
     }
-    html += '<p class="muted mt u-hint u-center" id="loginerr" role="alert"></p>';
+    html += '<p class="muted mt u-hint u-textleft" id="loginerr" role="alert"></p>';
     host.innerHTML = html;
+
+    host.querySelectorAll(".pw-eye").forEach(function (eb) {
+      eb.addEventListener("click", function () {
+        var inp = document.getElementById(eb.dataset.eye);
+        if (!inp) return;
+        var show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        eb.textContent = show ? "Hide" : "Show";
+        eb.setAttribute("aria-label", show ? "Hide secret" : "Show secret");
+      });
+    });
 
     function submit() {
       var body, lu = document.getElementById("lu");
@@ -1046,11 +1267,16 @@
       '<a class="skip" href="#main">Skip to content</a>' +
       '<div class="shell">' +
       '<nav class="side" aria-label="Sections">' +
-        '<div class="logo">' + I.logo + "<span>gitsync</span></div>" + navHtml +
-        '<div class="foot">' +
-          '<div class="meta" id="side-version">gitsync</div>' +
-          '<button class="nav u-linkbtn u-linkbtn-block" id="logout" type="button">' +
-            I.logout + "<span>Sign out</span></button>" +
+        '<div class="side-inner">' +
+          '<div class="logo">' + I.logo + "<span>gitsync</span></div>" +
+          '<button class="nav cmdk-trigger" id="side-cmdk" type="button" aria-label="Quick jump (Ctrl+K)">' +
+            I.search + '<span>Jump…</span><kbd>⌘K</kbd></button>' +
+          navHtml +
+          '<div class="foot">' +
+            '<div class="meta" id="side-version">gitsync</div>' +
+            '<button class="nav u-linkbtn u-linkbtn-block" id="logout" type="button">' +
+              I.logout + "<span>Sign out</span></button>" +
+          "</div>" +
         "</div>" +
       "</nav>" +
       '<div class="content">' +
@@ -1059,19 +1285,19 @@
           '<span class="status" id="top-status"><span class="pip"></span>' +
             '<span id="top-status-text" role="status">connecting…</span></span>' +
           '<div class="spacer"></div>' +
-          '<button class="btn sm danger hide" id="top-stop" title="Stop running sync" aria-label="Stop running sync">' +
+          '<button type="button" class="btn sm danger hide" id="top-stop" title="Stop running sync" aria-label="Stop running sync">' +
             I.stop + "<span>Stop</span></button>" +
-          '<button class="btn sm" id="top-pause" title="Pause or resume scheduled sync" aria-label="Pause or resume scheduled sync">' +
+          '<button type="button" class="btn sm" id="top-pause" title="Pause or resume scheduled sync" aria-label="Pause or resume scheduled sync">' +
             '<span id="top-pause-icon" aria-hidden="true">' + I.pause + "</span>" +
             '<span id="top-pause-text">Pause</span></button>' +
-          '<button class="btn sm" id="top-dry" title="Dry run" aria-label="Dry run">' +
+          '<button type="button" class="btn sm" id="top-dry" title="Dry run" aria-label="Dry run">' +
             I.eye + "<span>Dry run</span></button>" +
-          '<button class="btn sm primary" id="top-sync" title="Sync now" aria-label="Sync now">' +
+          '<button type="button" class="btn sm primary" id="top-sync" title="Sync now" aria-label="Sync now">' +
             I.sync + "<span>Sync now</span></button>" +
-          '<button class="btn sm icon" id="top-help" title="User guide &amp; shortcuts (?)" aria-label="User guide and keyboard shortcuts">' + I.help + "</button>" +
-          '<button class="btn sm icon" id="top-theme" title="Theme: Auto (click to change)" aria-label="Change colour theme">' +
+          '<button type="button" class="btn sm icon" id="top-help" title="User guide &amp; shortcuts (?)" aria-label="User guide and keyboard shortcuts">' + I.help + "</button>" +
+          '<button type="button" class="btn sm icon" id="top-theme" title="Theme: Auto (click to change)" aria-label="Change colour theme">' +
             I.theme + "</button>" +
-          '<button class="btn sm icon" id="top-logout" title="Sign out" aria-label="Sign out">' +
+          '<button type="button" class="btn sm icon" id="top-logout" title="Sign out" aria-label="Sign out">' +
             I.logout + "</button>" +
           '<div class="topbar-progress" id="top-progress" role="progressbar" aria-label="Sync progress" ' +
             'aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>' +
@@ -1081,6 +1307,8 @@
 
     document.getElementById("logout").addEventListener("click", doLogout);
     document.getElementById("top-logout").addEventListener("click", doLogout);
+    var cmdkBtn = document.getElementById("side-cmdk");
+    if (cmdkBtn) cmdkBtn.addEventListener("click", commandPalette);
     var themeBtn = document.getElementById("top-theme");
     if (themeBtn) themeBtn.addEventListener("click", cycleTheme);
     setTheme(themeMode());
@@ -1093,7 +1321,7 @@
 
   function doLogout(e) {
     if (e) e.preventDefault();
-    api("GET", "/api/logout")
+    api("POST", "/api/logout", {})
       .then(function () { location.href = "index.html"; })
       .catch(function (err) { toast(apiError(err), "bad"); });
   }
@@ -1188,7 +1416,9 @@
         syncListeners.forEach(function (cb) { try { cb(s.job_id, {}); } catch (e) {} });
       }
     }).catch(function () {});
-    setInterval(function () {
+    if (_statusTimer) clearInterval(_statusTimer);
+    _statusTimer = setInterval(function () {
+      if (document.body.dataset.login) { clearInterval(_statusTimer); _statusTimer = null; return; }
       if (document.visibilityState === "visible") refreshStatus();
     }, 15000);
   }
@@ -1218,7 +1448,10 @@
         if (syncBtn) { syncBtn.disabled = false; syncBtn.title = "Sync now"; }
       }
       if (s.paused) { setStatus("Paused · all syncs suspended", "warn"); return s; }
-      if (s.syncing) { setStatus("Syncing…", "live"); return s; }
+      if (s.syncing) {
+        if (!_activeJob) setStatus("Syncing…", "live");
+        return s;
+      }
       if (s.has_runnable_routes === false) {
         setStatus("Setup needed · no active routes");
         return s;
@@ -1245,7 +1478,9 @@
     I: I, esc: esc, apiError: apiError, cleanError: cleanError, api: api,
     checkSession: checkSession, toast: toast, busy: busy, modalConfirm: modalConfirm,
     bytes: bytes, ago: ago, agoIso: agoIso, formatDate: formatDate, pct: pct,
-    svgSpark: svgSpark, tokenStateBadge: tokenStateBadge, stateClass: stateClass,
+    svgSpark: svgSpark, outcomeChart: outcomeChart, barList: barList, applyBarWidths: applyBarWidths,
+    commandPalette: commandPalette, copyDiagnosticBundle: copyDiagnosticBundle,
+    tokenStateBadge: tokenStateBadge, stateClass: stateClass,
     sse: sse, watchJob: watchJob, showLogin: showLogin, renderShell: renderShell,
     el: el, bar: bar, subtabs: subtabs, field: field, select: select, enhanceSelects: enhanceSelects, loading: loading,
     emptyState: emptyState, errorBox: errorBox, startSync: startSync, onSync: onSync,

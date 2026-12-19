@@ -8,25 +8,29 @@
     var routes = [];
 
     host.innerHTML =
-      '<div class="grid">' +
+      '<div class="tools-grid">' +
         '<section class="card">' +
           '<div class="card-head"><h2 class="card-title">Health &amp; Login Checks</h2></div>' +
-          '<p class="muted u-fs13">Verify config, platform logins, token expiry, disk space, and timer setup.</p>' +
+          '<div class="tools-body">' +
+            '<p class="muted u-fs13">Verify config, platform logins, token expiry, disk space, and timer setup.</p>' +
+          '</div>' +
           '<div class="card-foot">' +
             '<div class="actions">' +
-              '<button class="btn sm primary" data-run="doctor" type="button">Run health check</button>' +
+              '<button class="btn sm" data-run="doctor" type="button">Run health check</button>' +
               '<button class="btn sm" data-run="doctorfix" type="button">Auto-fix issues</button>' +
               '<button class="btn sm" data-run="tokens" type="button">Check tokens</button>' +
+              '<button class="btn sm ghost" id="copy-diag-btn" type="button">' + G.I.copy + '<span>Copy diagnostic</span></button>' +
             '</div>' +
           '</div>' +
         '</section>' +
 
         '<section class="card">' +
-          '<div class="card-head"><h2 class="card-title">Compare &amp; Repair Route</h2></div>' +
-          '<div class="tools-fields">' +
+          '<div class="card-head"><h2 class="card-title">Compare &amp; Repair Route</h2>' +
+            '<a class="u-fs12" href="repos.html#compare">Open Compare matrix →</a></div>' +
+          '<div class="tools-body"><div class="tools-fields">' +
             G.field("Route to check", '<select id="m-route" name="route"></select>') +
             '<label class="check"><input type="checkbox" id="m-fix-dry" checked> Preview changes first (Dry run)</label>' +
-          '</div>' +
+          '</div></div>' +
           '<div class="card-foot">' +
             '<div class="actions">' +
               '<button class="btn sm" data-run="compare" type="button">Check sync status</button>' +
@@ -38,13 +42,15 @@
 
         '<section class="card">' +
           '<div class="card-head"><h2 class="card-title">Local Cache Storage</h2></div>' +
-          '<div class="form-grid">' +
-            G.field("Top N largest repos", '<input type="number" id="disk-top" value="10" min="0" inputmode="numeric">') +
-            G.field("Prune age (days)", '<input type="number" id="gc-older" value="0" min="0" inputmode="numeric">') +
-          '</div>' +
-          '<div class="u-row8">' +
-            '<label class="check"><input type="checkbox" id="disk-orphans"> List orphaned mirrors</label>' +
-            '<label class="check"><input type="checkbox" id="gc-agg"> Deep pack cleanup</label>' +
+          '<div class="tools-body">' +
+            '<div class="form-grid">' +
+              G.field("Top N largest repos", '<input type="number" id="disk-top" value="10" min="0" inputmode="numeric">') +
+              G.field("GC idle age (days)", '<input type="number" id="gc-older" value="0" min="0" inputmode="numeric">') +
+            '</div>' +
+            '<div class="u-row8">' +
+              '<label class="check"><input type="checkbox" id="disk-orphans"> List orphaned mirrors</label>' +
+              '<label class="check"><input type="checkbox" id="gc-agg"> Deep pack cleanup</label>' +
+            '</div>' +
           '</div>' +
           '<div class="card-foot">' +
             '<div class="actions">' +
@@ -56,27 +62,30 @@
         '</section>' +
 
         '<section class="card">' +
-          '<div class="card-head"><h2 class="card-title">Sync Specific Repos</h2></div>' +
-          '<div class="tools-fields">' +
+          '<div class="card-head"><h2 class="card-title">Sync Specific Repos</h2>' +
+            '<a class="u-fs12" href="repos.html">Pick in Repositories →</a></div>' +
+          '<div class="tools-body"><div class="tools-fields">' +
             G.field("Repository names (comma-separated)", '<input type="text" id="mirror-repos" placeholder="e.g. gitsync,notes">') +
             '<div class="form-grid">' +
               G.field("Source host (optional)", '<select id="mirror-from"></select>') +
               G.field("Target host (optional)", '<select id="mirror-to"></select>') +
             '</div>' +
-          '</div>' +
-          '<div class="card-foot"><div class="actions"><button class="btn sm primary" data-run="mirror" type="button">Sync now</button></div></div>' +
+          '</div></div>' +
+          '<div class="card-foot"><div class="actions"><button class="btn sm" data-run="mirror" type="button">Sync selected</button></div></div>' +
         '</section>' +
 
         '<section class="card">' +
           '<div class="card-head"><h2 class="card-title">Disaster Restore from Cache</h2></div>' +
-          '<p class="muted u-fs125">Push local cached mirrors back to a platform if your account or repos were lost. Previews first.</p>' +
-          '<div class="tools-fields">' +
-            G.field("Restore to platform", '<select id="restore-to"></select>') +
-            G.field("Only specific repos (optional)", '<input type="text" id="restore-repos" placeholder="Blank = restore all cached repos">') +
-            '<div class="u-row8">' +
-              '<label class="check"><input type="checkbox" id="restore-dry"> Preview only</label>' +
-              '<label class="check"><input type="checkbox" id="restore-prune"> Delete extras on target</label>' +
-              '<label class="check"><input type="checkbox" id="restore-public"> Create as public</label>' +
+          '<div class="tools-body">' +
+            '<p class="muted u-fs125">Push local cached mirrors back to a platform if your account or repos were lost. Previews first.</p>' +
+            '<div class="tools-fields">' +
+              G.field("Restore to platform", '<select id="restore-to"></select>') +
+              G.field("Only specific repos (optional)", '<input type="text" id="restore-repos" placeholder="Blank = restore all cached repos">') +
+              '<div class="u-row8">' +
+                '<label class="check"><input type="checkbox" id="restore-dry"> Preview only</label>' +
+                '<label class="check"><input type="checkbox" id="restore-prune"> Delete extras on target</label>' +
+                '<label class="check"><input type="checkbox" id="restore-public"> Create as public</label>' +
+              '</div>' +
             '</div>' +
           '</div>' +
           '<div class="card-foot"><div class="actions"><button class="btn sm warn" data-run="restore" type="button">Preview &amp; restore</button></div></div>' +
@@ -84,7 +93,9 @@
 
         '<section class="card">' +
           '<div class="card-head"><h2 class="card-title">App Updates &amp; Removal</h2></div>' +
-          '<p class="muted u-fs13">Update gitsync to the newest version or remove the background scheduler and CLI link.</p>' +
+          '<div class="tools-body">' +
+            '<p class="muted u-fs13">Update gitsync to the newest version or remove the background scheduler and CLI link.</p>' +
+          '</div>' +
           '<div class="card-foot">' +
             '<div class="actions">' +
               '<button class="btn sm" data-run="update" type="button">Update gitsync</button>' +
@@ -97,22 +108,23 @@
       '<section class="card hide mt" id="tool-out-card">' +
         '<div class="card-head"><h2 class="card-title" id="tool-out-title">Output</h2>' +
         '<span class="muted mono" id="tool-out-status"></span></div>' +
-        '<div class="viewer" id="tool-out" role="log" aria-live="polite" tabindex="0" aria-label="Tool output"></div>' +
+        '<div class="viewer" id="tool-out" role="region" tabindex="0" aria-label="Tool output"></div>' +
       '</section>' +
 
       '<section class="card mt">' +
         '<div class="card-head"><h2 class="card-title">Configuration Backup &amp; Restore</h2></div>' +
         '<p class="muted u-fs125">Exports omit credentials so backups stay safe. On import, existing credentials on this host are kept.</p>' +
         '<div class="field mt">' +
-          '<label for="import-file">Load export file or paste JSON below</label>' +
+          '<label for="import-file">Load exported JSON file</label>' +
           '<input type="file" id="import-file" accept=".json,application/json">' +
         '</div>' +
         '<div class="field">' +
+          '<label for="import-config">Or paste exported JSON</label>' +
           '<textarea id="import-config" rows="5" placeholder="Paste exported JSON here…"></textarea>' +
         '</div>' +
         '<div class="card-foot">' +
           '<div class="actions">' +
-            '<button class="btn sm primary" id="import-config-btn" type="button">Import config</button>' +
+            '<button class="btn sm" id="import-config-btn" type="button">Import config</button>' +
             '<label class="check u-fs125"><input type="checkbox" id="import-replace"> Replace entire config</label>' +
           '</div>' +
           '<button class="btn sm" id="export-config" type="button">' + G.I.download + '<span>Export JSON</span></button>' +
@@ -150,12 +162,22 @@
     host.querySelectorAll("button[data-run]").forEach(function (b) {
       b.addEventListener("click", function () { G.busy(b, function () { return run(b.dataset.run); }); });
     });
+    var diagBtn = host.querySelector("#copy-diag-btn");
+    if (diagBtn) {
+      diagBtn.addEventListener("click", function () {
+        G.busy(diagBtn, function () { return G.copyDiagnosticBundle(); });
+      });
+    }
 
     // Config export & import
     host.querySelector("#export-config").addEventListener("click", function () {
       var btn = this;
       G.busy(btn, function () {
-        return fetch("api/config/export", { credentials: "same-origin" }).then(function (r) {
+        return fetch("/api/config/export", {
+          credentials: "same-origin",
+          headers: { "X-Gitsync-Request": "1" }
+        }).then(function (r) {
+          if (r.status === 401) { G.showLogin(); throw new Error("unauthorized"); }
           if (!r.ok) throw new Error("Export failed (" + r.status + ")");
           return r.blob();
         }).then(function (b) {

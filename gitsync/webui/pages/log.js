@@ -24,8 +24,8 @@
           '<a class="btn sm" href="/api/log/download">' + G.I.download + '<span>Download log</span></a>' +
         "</div>" +
         '<div class="toolbar-sep">' +
-          '<div class="muted mb u-fs125" id="l-meta"></div>' +
-          '<div class="viewer" id="l-lines" role="log" aria-live="polite" tabindex="0" aria-label="Log output">' +
+          '<div class="muted mb u-fs125" id="l-meta" role="status" aria-live="polite"></div>' +
+          '<div class="viewer" id="l-lines" role="region" tabindex="0" aria-label="Log output">' +
             G.loading() + "</div>" +
         "</div>" +
       "</section>";
@@ -52,7 +52,7 @@
 
     function load() {
       var tailEl = host.querySelector("#l-tail");
-      if (!tailEl) { clearInterval(timer); return; }
+      if (!tailEl || !tailEl.isConnected) { clearInterval(timer); return; }
       var tail = tailEl.value;
       var q = host.querySelector("#l-q").value.trim();
       var viewer = host.querySelector("#l-lines");

@@ -43,6 +43,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import signal
 import re
 import secrets
 import socket
@@ -108,7 +109,7 @@ PERMISSIONS_POLICY = ("geolocation=(), camera=(), microphone=(), "
 
 MAX_BODY = 1 << 20                      # 1 MB request cap
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_REPO_RE = re.compile(r"^[A-Za-z0-9._/*?-]{1,128}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._/*?][A-Za-z0-9._/*?-]{0,127}$")
 
 _TTY = sys.stdout.isatty()
 _UNDER_SYSTEMD = bool(os.environ.get("JOURNAL_STREAM")
@@ -228,22 +229,25 @@ def check_password(username, password):
     a = get_auth()
     if not a:
         return False
-    if not hmac.compare_digest(str(username or "").encode("utf-8"),
-                               str(a.get("username", "")).encode("utf-8")):
-        return False
     try:
         salt = bytes.fromhex(a["salt"])
         iterations = int(a.get("iterations", _PBKDF2_ITER))
     except (ValueError, KeyError, TypeError):
         return False
+    # Always run PBKDF2 so invalid usernames do not short-circuit ~100ms faster.
     dk = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"),
                              salt, iterations)
-    return hmac.compare_digest(dk.hex(), str(a.get("hash", "")))
+    user_ok = hmac.compare_digest(str(username or "").encode("utf-8"),
+                                  str(a.get("username", "")).encode("utf-8"))
+    hash_ok = hmac.compare_digest(dk.hex(), str(a.get("hash", "")))
+    return bool(user_ok and hash_ok)
 
 
 class _Throttle:
     """in-memory brake on guessing, keyed per client+account, lost on
     restart (documented trade-off)."""
+
+    MAX_KEYS = 2048
 
     def __init__(self, max_fails=8, window=120):
         self.max_fails = max_fails
@@ -251,16 +255,33 @@ class _Throttle:
         self._fails = {}
         self._lock = threading.Lock()
 
+    def _prune(self, now):
+        if len(self._fails) < self.MAX_KEYS:
+            return
+        fresh = {}
+        for k, ts in self._fails.items():
+            keep = [t for t in ts if now - t < self.window]
+            if keep:
+                fresh[k] = keep
+        self._fails = fresh
+        if len(self._fails) >= self.MAX_KEYS:
+            self._fails.clear()
+
     def locked(self, key):
         with self._lock:
             now = time.time()
             recent = [t for t in self._fails.get(key, []) if now - t < self.window]
-            self._fails[key] = recent
+            if recent:
+                self._fails[key] = recent
+            else:
+                self._fails.pop(key, None)
             return len(recent) >= self.max_fails
 
     def fail(self, key):
         with self._lock:
-            self._fails.setdefault(key, []).append(time.time())
+            now = time.time()
+            self._prune(now)
+            self._fails.setdefault(key, []).append(now)
 
     def reset(self, key):
         with self._lock:
@@ -296,7 +317,8 @@ class Redactor:
                 if t:
                     secs.add(t)
             n = (cfg.get("settings") or {}).get("notify") or {}
-            for k in ("telegram_token", "discord_webhook"):
+            for k in ("telegram_token", "discord_webhook", "slack_webhook",
+                      "ntfy_token", "ntfy_url", "webhook_url", "smtp_password"):
                 v = n.get(k)
                 if v:
                     secs.add(v)
@@ -306,6 +328,13 @@ class Redactor:
             if WH.get_secret():
                 secs.add(WH.get_secret())
         except Exception:
+            pass
+        try:
+            with open(_token_path(), "r", encoding="utf-8") as tf:
+                wt = tf.read().strip()
+                if wt:
+                    secs.add(wt)
+        except OSError:
             pass
         for k in ("GITHUB_TOKEN", "GITLAB_TOKEN", "FORGEJO_TOKEN",
                   "GITEA_TOKEN", "BITBUCKET_TOKEN", "GITSYNC_WEB_TOKEN"):
@@ -545,6 +574,7 @@ class Job:
         self.argv = argv
         self.mutating = mutating
         self.lines = []
+        self.line_offset = 0
         self.progress = {"done": 0, "total": 0, "repo": "", "status": ""}
         self.done = False
         self.exit = None
@@ -586,7 +616,9 @@ def _run_job(job):
                 with job.cond:
                     job.lines.append(line)
                     if len(job.lines) > Job.MAX_LINES:
-                        del job.lines[:len(job.lines) - Job.MAX_LINES]
+                        drop = len(job.lines) - Job.MAX_LINES
+                        del job.lines[:drop]
+                        job.line_offset += drop
                     parsed = SYNC.parse_progress_line(line)
                     if parsed:
                         d, t, st, repo = parsed
@@ -1031,8 +1063,18 @@ def _public_record(r):
     if not r:
         return None
     fails = [{"route": f.get("route"), "repo": f.get("repo"),
-              "error": _redactor().redact(str(f.get("error", ""))[:200])}
+              "error": _redactor().redact(str(f.get("error", ""))[:200]),
+              "partial": bool(f.get("partial"))}
              for f in (r.get("failures") or [])]
+    per_route = {}
+    for rn, rv in (r.get("per_route") or {}).items():
+        if isinstance(rv, dict):
+            per_route[str(rn)] = {
+                "ok": int(rv.get("ok") or 0),
+                "partial": int(rv.get("partial") or 0),
+                "failed": int(rv.get("failed") or 0),
+            }
+    synced_list = r.get("synced_repos") or []
     return {"finished_at": r.get("finished_at"), "ok": r.get("ok", 0),
             "partial": r.get("partial", 0), "failed": r.get("failed", 0),
             "repos": r.get("repos", 0), "elapsed_sec": r.get("elapsed_sec"),
@@ -1042,7 +1084,13 @@ def _public_record(r):
             # skipped=1: without this the dashboard read "0 OK of 0" as a
             # run that did nothing rather than "nothing was due yet"
             "skipped": r.get("skipped", 0),
-            "would_change": r.get("would_change")}
+            "would_change": r.get("would_change"),
+            "blocked": r.get("blocked") or None,
+            "error": _redactor().redact(str(r.get("error") or "")[:200]) or None,
+            "pruned": int(r.get("pruned") or 0),
+            "prune_failed": int(r.get("prune_failed") or 0),
+            "per_route": per_route,
+            "synced_repos_count": len(synced_list) if isinstance(synced_list, list) else 0}
 
 
 def _probe(name, p):
@@ -1169,8 +1217,9 @@ def _tool_argv(kind, b):
         return argv, True
     if kind == "update":
         # reinstalls to /opt and rewrites the timer; the running web process
-        # keeps its old code until it is restarted, which the card says
-        return ["update"], True
+        # keeps its old code until it is restarted, which the card says.
+        # Non-TTY subprocess needs --yes (web UI confirms via modal first).
+        return ["update", "--yes"], True
     if kind == "uninstall":
         # the CLI refuses to run unattended without --yes; the web card makes
         # the operator type the word first, so the flag is earned, not assumed
@@ -1298,9 +1347,12 @@ def make_handler():
             if not raw:
                 return {}
             try:
-                return json.loads(raw.decode() or "{}")
-            except ValueError:
+                parsed = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, ValueError):
                 raise _BadJson()
+            if not isinstance(parsed, dict):
+                raise _BadJson()
+            return parsed
 
         def _qs(self):
             if "?" not in self.path:
@@ -1422,11 +1474,22 @@ def make_handler():
             return _forwarded_ip(peer, self.headers.get("X-Forwarded-For", ""),
                                  _trusted_proxies())
 
+        @staticmethod
+        def _extract_host(raw):
+            s = (raw or "").strip()
+            if "://" in s:
+                s = urllib.parse.urlsplit(s).netloc
+            if s.startswith("["):
+                end = s.find("]")
+                if end > 0:
+                    return s[1:end].strip().lower()
+                return ""
+            return s.rsplit(":", 1)[0].strip().lower() if ":" in s else s.lower()
+
         def _host_ok(self):
-            host = self.headers.get("Host", "")
-            h = host.rsplit(":", 1)[0].strip().strip("[]").lower() \
-                if ":" in host and not host.strip().startswith("[") \
-                else host.split(":")[0].strip().strip("[]").lower()
+            h = self._extract_host(self.headers.get("Host", ""))
+            if not h:
+                return False
             allowed = ("localhost", "127.0.0.1", "::1", self.server.bind_host)
             if h in allowed or h in self.server.extra_hosts:
                 return True
@@ -1455,10 +1518,9 @@ def make_handler():
                     return 403, "missing CSRF header"
                 origin = self.headers.get("Origin", "")
                 if origin:
-                    oh = origin.split("//", 1)[-1]
-                    oh = oh.rsplit(":", 1)[0].strip().strip("[]").lower() \
-                        if ":" in oh and not oh.startswith("[") \
-                        else oh.split(":")[0].lower()
+                    oh = self._extract_host(origin)
+                    if not oh:
+                        return 403, "bad Origin"
                     try:
                         ip = ipaddress.ip_address(oh)
                         if not (ip.is_loopback or ip.is_private):
@@ -1634,8 +1696,9 @@ def make_handler():
             sent = 0
             while True:
                 with job.cond:
-                    lines = job.lines[sent:]
-                    sent = len(job.lines)
+                    start_idx = max(0, sent - job.line_offset)
+                    lines = job.lines[start_idx:]
+                    sent = job.line_offset + len(job.lines)
                     snap = dict(job.progress)
                     done, ex, er = job.done, job.exit, job.error
                     el = round((job.finished or time.time()) - job.started, 1)
@@ -1909,7 +1972,7 @@ def h_status(handler):
 
 
 def _epoch(stamp):
-    """'2026-11-13 06:10:53' (local time) -> seconds since the epoch."""
+    """'2026-11-13 06:10:53' (local clock) -> seconds since 1970-01-01."""
     try:
         return float((datetime.strptime(str(stamp), "%Y-%m-%d %H:%M:%S")
                       - datetime(1970, 1, 1)).total_seconds())
@@ -2186,11 +2249,13 @@ def h_platform_add(handler):
         raise _Http(400, "unknown platform type")
     if not _valid_platform_url(b.get("url", "")):
         raise _Http(400, "url must be http(s) with a bare host")
+    if b.get("url_template"):
+        ut = str(b.get("url_template")).strip()
+        if ut.startswith("-") or ut.lower().startswith("ext::") or any(ord(c) < 32 for c in ut):
+            raise _Http(400, "invalid url_template")
     if ptype == "local":
         if not _valid_local_path(b.get("path", "")):
             raise _Http(400, "local path must be a writable, non-system folder")
-    elif not (b.get("path") or "").strip() and ptype == "local":
-        raise _Http(400, "local platforms need a path")
 
     def do(cfg):
         if name in (cfg.get("platforms") or {}):
@@ -3296,28 +3361,23 @@ def h_selection_file(handler):
             # do not silently attach to an unrelated route
             raise _Http(400, "no route has '%s' as its source; nothing attached"
                         % (platform or "?"))
-        # confine the output to the config dir — never allow a caller-chosen
-        # absolute path (it could clobber config.json / web.token)
+        # confine selection files strictly inside CONFIG_DIR/selections so
+        # callers can never clobber config.json, web.token, or sessions.json
+        sel_dir = os.path.join(C.CONFIG_DIR, "selections")
+        os.makedirs(sel_dir, exist_ok=True)
         rel = (b.get("path") or "").strip()
-        default = os.path.join(C.CONFIG_DIR, "repos-%s.txt"
-                               % (platform or "selection"))
-        target = _confined_path(rel, C.CONFIG_DIR) if rel else default
-        if target is None:
-            target = default
-        # even the default must be inside the config dir
-        if _confined_path(target, C.CONFIG_DIR) is None:
-            raise _Http(400, "output path outside the config dir")
-        d = os.path.dirname(target)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        tmp = target + ".tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(tmp, flags, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write("# repos synced by gitsync — one per line, # comments\n")
-            for r in repos:
-                f.write(r + "\n")
-        os.replace(tmp, target)
+        default = os.path.join(sel_dir, "repos-%s.txt" % (platform or "selection"))
+        target = default
+        if rel:
+            base_name = os.path.basename(rel)
+            if base_name and not base_name.startswith(".") and base_name.lower().endswith(".txt"):
+                cand = _confined_path(base_name, sel_dir)
+                if cand is not None:
+                    target = cand
+        if _confined_path(target, sel_dir) is None:
+            raise _Http(400, "output path outside the selections dir")
+        content = "# repos synced by gitsync — one per line, # comments\n" + "".join(r + "\n" for r in repos)
+        C.atomic_write_text(target, content, mode=0o600)
         for r in routes:
             r["include_file"] = target
             r.pop("include", None)
@@ -3712,28 +3772,116 @@ def h_log_download(handler):
     except OSError:
         lines = []
     body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-    handler.send_response(200)
-    handler.send_header("Content-Type", "text/plain; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Content-Disposition",
-                        'attachment; filename="gitsync.log"')
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.end_headers()
-    if not getattr(handler, "_head_only", False):
-        handler.wfile.write(body)
+    handler._send(200, body, "text/plain; charset=utf-8", extra={
+        "Content-Disposition": 'attachment; filename="gitsync.log"',
+        "Cache-Control": "no-store",
+    })
+
+
+def _history_stats(pub_recs):
+    """Aggregate truthful operator metrics from recorded sync runs."""
+    real = [r for r in pub_recs
+            if not r.get("dry_run")
+            and not (r.get("skipped") and not r.get("repos")
+                     and not r.get("failed") and not r.get("partial")
+                     and not r.get("blocked"))]
+    total = len(real)
+    clean = partial = failed = blocked = total_pruned = 0
+    durations = []
+    flaky = {}
+    routes = set()
+    for r in real:
+        total_pruned += int(r.get("pruned") or 0)
+        for rn in (r.get("per_route") or {}):
+            routes.add(rn)
+        if r.get("blocked"):
+            blocked += 1
+        elif (r.get("failed") or 0) > 0:
+            failed += 1
+        elif (r.get("partial") or 0) > 0:
+            partial += 1
+        else:
+            clean += 1
+        sec = r.get("elapsed_sec")
+        if isinstance(sec, (int, float)) and sec >= 0:
+            durations.append(float(sec))
+        for f in (r.get("failures") or []):
+            rn = f.get("route") or ""
+            rp = f.get("repo") or ""
+            if rn:
+                routes.add(rn)
+            if rp and rp not in ("-", "?", "prune"):
+                key = "%s/%s" % (rn, rp) if rn else rp
+                flaky[key] = flaky.get(key, 0) + 1
+    streak = 0
+    for r in reversed(real):
+        if r.get("blocked") or (r.get("failed") or 0) > 0 or (r.get("partial") or 0) > 0:
+            break
+        streak += 1
+    durations.sort()
+    median_sec = None
+    p95_sec = None
+    if durations:
+        mid = len(durations) // 2
+        median_sec = round(durations[mid] if len(durations) % 2 else (durations[mid - 1] + durations[mid]) / 2.0, 1)
+        p95_idx = min(len(durations) - 1, max(0, int(len(durations) * 0.95) - (0 if len(durations) == 1 else 1)))
+        p95_sec = round(durations[p95_idx], 1)
+    top_flaky = [{"repo": k, "failures": v}
+                 for k, v in sorted(flaky.items(), key=lambda kv: (-kv[1], kv[0]))
+                 if v >= 2][:6]
+    return {
+        "total_runs": total,
+        "clean_runs": clean,
+        "partial_runs": partial,
+        "failed_runs": failed,
+        "blocked_runs": blocked,
+        "success_rate": round(100.0 * clean / total, 1) if total else None,
+        "clean_streak": streak,
+        "median_sec": median_sec,
+        "p95_sec": p95_sec,
+        "total_pruned": total_pruned,
+        "flaky_repos": top_flaky,
+        "routes": sorted(routes),
+    }
+
+
+def _record_outcome(r):
+    if r.get("blocked"):
+        return "blocked"
+    if r.get("dry_run"):
+        return "dry"
+    bad = (r.get("failed") or 0) + (r.get("partial") or 0)
+    if r.get("skipped") and not r.get("repos") and not bad:
+        return "skipped"
+    if (r.get("failed") or 0) > 0:
+        return "failed"
+    if (r.get("partial") or 0) > 0:
+        return "partial"
+    return "ok"
 
 
 def h_history(handler):
     n = (handler._qs().get("n") or ["40"])[0]
     try:
-        n = int(n)
+        n = max(1, min(200, int(n)))
     except ValueError:
         raise _Http(400, "n must be a number")
     recs = SYNC.last_records(n)
+    pub = [_public_record(r) for r in recs]
+    spark_points = [{
+        "elapsed_sec": r.get("elapsed_sec") if isinstance(r.get("elapsed_sec"), (int, float)) else None,
+        "outcome": _record_outcome(r),
+        "finished_at": r.get("finished_at"),
+        "ok": r.get("ok", 0),
+        "partial": r.get("partial", 0),
+        "failed": r.get("failed", 0),
+        "repos": r.get("repos", 0),
+    } for r in pub[-30:]]
     handler._json({
-        "records": [_public_record(r) for r in recs],
-        "spark": [r.get("elapsed_sec", 0) or 0 for r in recs[-30:]],
+        "records": pub,
+        "spark": [r.get("elapsed_sec", 0) or 0 for r in pub[-30:]],
+        "spark_points": spark_points,
+        "stats": _history_stats(pub),
     })
 
 
@@ -3794,14 +3942,18 @@ def h_settings_put(handler):
                     else:
                         r.pop("prune_repos", None)
             _drop_compare_cache()
+        # Sync hooks execute OS binaries and must not be newly set from the
+        # browser (prevents web-cookie-to-RCE). Clearing an existing hook or
+        # saving unchanged values still succeeds cleanly.
         for key, name in (("hook_pre", "pre"), ("hook_post", "post")):
             if key in b:
                 hooks = st.setdefault("hooks", {})
+                cur = (hooks.get(name) or "").strip()
                 v = (b.get(key) or "").strip()
-                if v:
-                    hooks[name] = v[:500]
-                else:
+                if not v:
                     hooks.pop(name, None)
+                elif v != cur:
+                    raise _Http(403, "sync hooks can only be set via CLI or config.json (read-only in Web UI for security)")
         _apply_setting(st, "theme", b, str, list(C.THEMES))
         if "trusted_proxies" in b:
             st["trusted_proxies"] = _clean_cidrs(b["trusted_proxies"])
@@ -3990,23 +4142,18 @@ def h_config_export(handler):
     except OSError as e:
         raise _Http(500, "cannot export the config: %s" % e)
     body = text.encode("utf-8")
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/json")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Content-Disposition",
-                        'attachment; filename="gitsync-config.json"')
-    handler.send_header("X-Gitsync-Redacted-Fields", str(len(removed)))
-    handler.end_headers()
-    handler.wfile.write(body)
+    handler._send(200, body, "application/json", extra={
+        "Content-Disposition": 'attachment; filename="gitsync-config.json"',
+        "X-Gitsync-Redacted-Fields": str(len(removed)),
+        "Cache-Control": "no-store",
+    })
 
 
 def h_config_import(handler):
     """merge a pasted config, keeping the credentials already on this box.
 
-    This is the other half of the export button. `C.import_config()` does the
-    safety work — the current config is backed up first, a platform that
-    already exists keeps its token, and a new platform is reported as needing
-    one — so the endpoint only has to hand it a file and relay the summary.
+    Validates platforms, local paths, URLs, CIDRs, and strips web-supplied
+    hooks before handing to C.import_config().
     """
     b = handler._body()
     text = (b.get("config") or "")
@@ -4020,6 +4167,30 @@ def h_config_import(handler):
         raise _Http(400, "not valid JSON: %s" % str(e)[:120])
     if not isinstance(incoming, dict):
         raise _Http(400, "not a gitsync config (expected an object)")
+    # Validate imported platform paths/URLs and block hooks RCE via web import
+    for pname, pspec in (incoming.get("platforms") or {}).items():
+        if not isinstance(pspec, dict):
+            raise _Http(400, "platform '%s' must be an object" % pname)
+        if not _valid_name(pname):
+            raise _Http(400, "invalid platform name '%s'" % pname)
+        ptype = pspec.get("type") or ""
+        if ptype and ptype not in C.PLATFORM_TYPES:
+            raise _Http(400, "unknown platform type '%s'" % ptype)
+        if pspec.get("url") and not _valid_platform_url(pspec.get("url")):
+            raise _Http(400, "invalid URL on platform '%s'" % pname)
+        if pspec.get("url_template"):
+            ut = str(pspec.get("url_template")).strip()
+            if ut.startswith("-") or ut.lower().startswith("ext::"):
+                raise _Http(400, "unsafe url_template on platform '%s'" % pname)
+        if ptype == "local" and pspec.get("path") and not _valid_local_path(pspec.get("path")):
+            raise _Http(400, "unsafe local path on platform '%s'" % pname)
+    inc_settings = incoming.get("settings")
+    if isinstance(inc_settings, dict):
+        inc_hooks = inc_settings.get("hooks")
+        if isinstance(inc_hooks, dict) and any((inc_hooks.get(k) or "").strip() for k in ("pre", "post")):
+            raise _Http(403, "imported config contains sync hooks; edit hooks in config.json or via CLI")
+        if "trusted_proxies" in inc_settings and inc_settings["trusted_proxies"]:
+            _clean_cidrs(inc_settings["trusted_proxies"])
     fd, tmp = tempfile.mkstemp(prefix="gitsync-import-", suffix=".json",
                                dir=C.CONFIG_DIR)
     os.close(fd)
@@ -4036,8 +4207,10 @@ def h_config_import(handler):
             os.remove(tmp)
         except OSError:
             pass
+    _redactor().reload()
+    _drop_compare_cache()
     _audit("config imported from the web UI")
-    _invalidate("platforms", "routes", "settings", "next", "sched")
+    _invalidate("platforms", "routes", "settings", "next", "sched", "health", "proxies")
     handler._json({"ok": True, "summary": summary})
 
 
@@ -4068,7 +4241,8 @@ def _compute_health():
     except Exception:
         tokens, tok_summary, tok_bad = [], "tokens: unknown", False
     disk = {"mirrors": 0, "size": 0, "free": None, "total": None,
-            "pct": None}
+            "pct": None, "min_free_gb": float(C.setting(cfg, "min_free_gb", 0) or 0)}
+    top_mirrors = []
     try:
         ms = DK.mirrors()
         free, tot = DK.fs_free(C.MIRROR_DIR)
@@ -4077,6 +4251,14 @@ def _compute_health():
         disk["free"], disk["total"] = free, tot
         if tot:
             disk["pct"] = int(100.0 * (tot - free) / tot)
+        now_ts = time.time()
+        for name, _path, sz, mt in ms[:8]:
+            top_mirrors.append({
+                "name": name,
+                "bytes": sz,
+                "human": DK.human(sz),
+                "age_days": round(max(0.0, (now_ts - mt) / 86400.0), 1),
+            })
         with _cache_lock:
             _cache["hub_size"] = (
                 {"mirrors": disk["mirrors"], "bytes": disk["size"]},
@@ -4087,12 +4269,38 @@ def _compute_health():
     wh = {"secret_set": bool(WH.get_secret()),
           "active": S.webhooks_active()}
     return {"tokens": tokens, "token_summary": tok_summary,
-            "token_bad": tok_bad, "disk": disk, "webhooks": wh,
+            "token_bad": tok_bad, "disk": disk, "top_mirrors": top_mirrors,
+            "webhooks": wh,
             "disk_human": {"size": DK.human(disk["size"]),
                            "free": DK.human(disk["free"]) if disk["free"]
                            else None,
                            "total": DK.human(disk["total"]) if disk["total"]
                            else None}}
+
+
+def h_diagnostic_bundle(handler):
+    """Secret-redacted operational snapshot for troubleshooting/support."""
+    cfg = C.load_config()
+    health, _ = _cached_swr("health", 60, _compute_health, {}, force=False, persist=True)
+    recs = [_public_record(r) for r in SYNC.last_records(10)]
+    bundle = {
+        "gitsync_version": __version__,
+        "python_version": sys.version.split()[0],
+        "platform_os": sys.platform,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "scheduler": _cached_scheduler(),
+        "next_run": _cached_next_run(),
+        "settings": _public_settings(cfg),
+        "platforms": [_public_platform(n, p) for n, p in (cfg.get("platforms") or {}).items()],
+        "routes": [_route_view(cfg, r) for r in C.routes(cfg)],
+        "health": health,
+        "history_stats": _history_stats(recs),
+        "recent_runs": recs[-5:],
+    }
+    raw = _redactor().redact(json.dumps(bundle, indent=2))
+    handler._send(200, raw.encode("utf-8"), "application/json", extra={
+        "Cache-Control": "no-store",
+    })
 
 
 def h_health(handler):
@@ -4161,6 +4369,7 @@ def h_webhooks_action(handler):
     action = b.get("action")
     if action == "rotate":
         WH.rotate_secret()
+        _redactor().reload()
         _say("  %s new webhook secret generated — read it with: "
              "gitsync webhooks --secret --show" % _c("33", "[web]"))
         _audit("webhook secret rotated")
@@ -4234,7 +4443,12 @@ def h_sync_cancel(handler):
     if not job or job.done or proc is None or proc.poll() is not None:
         return handler._err(409, "nothing is running")
     try:
-        proc.terminate()
+        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        pass
     except Exception as e:
         return handler._err(500, "could not stop it: %s" % str(e)[:80])
     _audit("sync cancelled from %s" % handler._client_ip())
@@ -4329,6 +4543,7 @@ ROUTES = [
     ("POST", re.compile(r"^/api/session$"), lambda h: h_login(h)),
     ("GET", re.compile(r"^/api/session$"), lambda h: h_session(h)),
     ("DELETE", re.compile(r"^/api/session$"), lambda h: h_logout(h)),
+    ("POST", re.compile(r"^/api/logout$"), lambda h: h_logout(h)),
     ("GET", re.compile(r"^/api/logout$"), lambda h: h_logout(h)),
     ("GET", re.compile(r"^/api/sessions$"), lambda h: h_sessions_list(h)),
     ("POST", re.compile(r"^/api/sessions/revoke-all$"),
@@ -4400,6 +4615,8 @@ ROUTES = [
     ("GET", re.compile(r"^/api/config/export$"), lambda h: h_config_export(h)),
     ("GET", re.compile(r"^/api/scopes$"), lambda h: h_scopes(h)),
     ("GET", re.compile(r"^/api/health$"), lambda h: h_health(h)),
+    ("GET", re.compile(r"^/api/diagnostic-bundle$"),
+     lambda h: h_diagnostic_bundle(h)),
     ("POST", re.compile(r"^/api/scheduler/install$"),
      lambda h: h_scheduler_install(h)),
     ("GET", re.compile(r"^/api/webhooks$"), lambda h: h_webhooks_get(h)),

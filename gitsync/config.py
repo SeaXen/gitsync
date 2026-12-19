@@ -193,12 +193,13 @@ def _read_json_once(path):
         return None, False
 
 
-def load_config():
+def load_config(strict=False):
     ensure_dirs()
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
     if not os.path.exists(CONFIG_FILE):
         return cfg
     saved = None
+    last_oserr = None
     for attempt in (0, 1):
         try:
             saved, ok = _read_json_once(CONFIG_FILE)
@@ -213,6 +214,7 @@ def load_config():
             saved = None
             break
         if ok:
+            last_oserr = None
             break
         # A transient OSError (a Windows share, a brief EACCES, another
         # writer mid-replace) used to be treated as "corrupt" and renamed
@@ -221,13 +223,16 @@ def load_config():
         if attempt == 0:
             time.sleep(0.05)
         else:
+            last_oserr = OSError("could not read %s" % CONFIG_FILE)
             saved = None
+    if strict and last_oserr is not None:
+        raise last_oserr
     if isinstance(saved, dict):
         # shallow-merge top level keys, preserving nested settings defaults
         for k, v in saved.items():
             if k == "settings" and isinstance(v, dict):
                 merged_s = dict(v)
-                for subk in ("notify", "hooks", "repo_meta"):
+                for subk in ("notify", "hooks"):
                     if isinstance(v.get(subk), dict) and isinstance(cfg["settings"].get(subk), dict):
                         sub = dict(cfg["settings"][subk])
                         sub.update(v[subk])
@@ -311,7 +316,7 @@ def update(fn):
                     msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
                 except (OSError, IOError):
                     pass
-            cfg = load_config()
+            cfg = load_config(strict=True)
             result = fn(cfg)
             save_config(cfg)
             return result
@@ -607,7 +612,7 @@ def import_config(path, cfg=None, replace=False):
         if replace:
             continue
         if isinstance(old, dict):
-            for key in list(plat):
+            for key in list(old):
                 if _looks_secret(key) and not plat.get(key) and old.get(key):
                     plat[key] = old[key]
                     kept.append("%s.%s" % (name, key))

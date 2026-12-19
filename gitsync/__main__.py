@@ -125,7 +125,7 @@ def cmd_prune(args):
             plat = P.make(tname, C.platform(cfg, tname))
             for it in items:
                 try:
-                    ok, err = plat.delete_repo({"name": it["name"]})
+                    ok, err = plat.delete_repo(it.get("repo") or {"name": it["name"]})
                 except Exception as e:
                     ok, err = False, str(e)[:120]
                 if ok:
@@ -159,6 +159,7 @@ def cmd_sync(args):
             print("--to does not apply to mesh route(s): %s" % ", ".join(mesh))
             print("  a mesh always syncs all of its peers; use --route to")
             print("  pick a route, or pause a target to keep one out")
+            return 2
         else:
             for r in routes:
                 r["targets"] = [t for t in r.get("targets", [])
@@ -344,13 +345,24 @@ def cmd_web(args):
         except ValueError as e:
             print(e)
             return 2
+        try:
+            from . import sessions as SESS
+            SESS.revoke_all()
+        except Exception:
+            pass
         print("password set for '%s' (stored as a PBKDF2 hash, mode 0600)." % user)
+        print("existing web sessions were revoked.")
         print("sign in with it at the web UI, or disable with "
               "gitsync web --disable-password.")
         return 0
     if getattr(args, "disable_password", False):
         web.clear_password()
-        print("password sign-in disabled (access-token sign-in still works).")
+        try:
+            from . import sessions as SESS
+            SESS.revoke_all()
+        except Exception:
+            pass
+        print("password sign-in disabled (access-token sign-in still works; active web sessions revoked).")
         return 0
     cfg = C.load_config()
     if getattr(args, "install", False):
@@ -1145,7 +1157,7 @@ def cmd_mirror(args):
     mesh = route.get("direction") == "mesh"
     if mesh:
         conflict = route.get("mesh_conflict") or \
-            C.setting(cfg, "mesh_conflict", "newest")
+            C.setting(cfg, "mesh_conflict", C.DEFAULT_MESH_CONFLICT)
         peers = {n: P.make(n, C.platform(cfg, n))
                  for n in SYNC.route_peers(cfg, route)}
         if args.to:
@@ -1352,6 +1364,7 @@ def cmd_disk(args):
     orphans = []
     expected_rel = set()
     listed = False
+    list_failed = []
     for route in C.routes(cfg):
         if route.get("enabled") is False:
             continue
@@ -1364,6 +1377,7 @@ def cmd_disk(args):
         try:
             repos = P.make(sname, sp).list_repos()
         except Exception as e:
+            list_failed.append(sname)
             print("cannot list %s to check for orphans: %s" % (sname, e))
             continue
         listed = True
@@ -1380,8 +1394,11 @@ def cmd_disk(args):
             name = r.get("name") or rid
             expected_rel.add(P._fs_safe(name))
             expected_rel.add(str(name))
-    if listed:
+    if listed and not list_failed:
         orphans = D.orphans(expected_rel)
+    elif list_failed:
+        print("orphan detection skipped: failed to list %s (refusing to misclassify live mirrors)"
+              % ", ".join(sorted(set(list_failed))))
 
     ms = D.mirrors()
     total = sum(m[2] for m in ms)
@@ -1451,35 +1468,46 @@ def cmd_disk(args):
             fcntl = None
         _lock = os.path.join(C.DATA_DIR, "sync.lock")
         C.ensure_dirs()
-        _fh = open(_lock, "w")
-        if fcntl:
-            try:
-                fcntl.flock(_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                print("a sync is running - not gc-ing")
-                return 2
-        older = args.older_than
-        todo = ms
-        if older:
-            cutoff = time.time() - older * 86400
-            todo = [m for m in ms if m[3] < cutoff]
-        if not todo:
-            print("\nnothing to gc (no mirror older than %s d)" % older)
-            return 0
-        if args.dry_run:
-            print("\ndry run: would gc %d mirror(s)%s"
+        _fh = open(_lock, "a+")
+        try:
+            if fcntl:
+                try:
+                    fcntl.flock(_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print("a sync is running - not gc-ing")
+                    return 2
+            older = args.older_than
+            todo = ms
+            if older:
+                cutoff = time.time() - older * 86400
+                todo = [m for m in ms if m[3] < cutoff]
+            if not todo:
+                print("\nnothing to gc (no mirror older than %s d)" % older)
+                return 0
+            if args.dry_run:
+                print("\ndry run: would gc %d mirror(s)%s"
+                      % (len(todo), " (idle > %s d)" % older if older else ""))
+                return 0
+            print("\ngc-ing %d mirror(s)%s — this can take a while..."
                   % (len(todo), " (idle > %s d)" % older if older else ""))
-            return 0
-        print("\ngc-ing %d mirror(s)%s — this can take a while..."
-              % (len(todo), " (idle > %s d)" % older if older else ""))
-        reclaimed = 0
-        for i, (name, path, size, mt) in enumerate(todo, 1):
-            got = D.gc_mirror(path, aggressive=args.aggressive)
-            reclaimed += got
-            print("  [%d/%d] %-28s %s -> %s"
-                  % (i, len(todo), name, D.human(size),
-                     D.human(max(0, size - got))))
-        print("\nreclaimed %s" % D.human(reclaimed))
+            reclaimed = 0
+            for i, (name, path, size, mt) in enumerate(todo, 1):
+                got = D.gc_mirror(path, aggressive=args.aggressive)
+                reclaimed += got
+                print("  [%d/%d] %-28s %s -> %s"
+                      % (i, len(todo), name, D.human(size),
+                         D.human(max(0, size - got))))
+            print("\nreclaimed %s" % D.human(reclaimed))
+        finally:
+            if fcntl:
+                try:
+                    fcntl.flock(_fh, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                _fh.close()
+            except OSError:
+                pass
     return 0
 
 
@@ -1801,7 +1829,7 @@ def cmd_doctor(args):
         problems.append("no config")
     print("\nplatforms:")
     for name, ptype, en, ok, info in _platforms_table(cfg):
-        if en and not ok:
+        if en.strip() == "ON" and ok.strip() != "OK":
             problems.append("platform %s failing" % name)
         print("  %-14s %-9s %-4s %-5s %s"
               % (name, ptype, en, ok, info))
@@ -1975,24 +2003,24 @@ def _doctor_fix():
             msvcrt = None
         if fcntl:
             try:
-                fh = open(lock, "w")
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fh, fcntl.LOCK_UN)
-                    fixed.append("sync lock was stale (no live sync)")
-                except OSError:
-                    fixed.append("a sync is running - lock left alone")
+                with open(lock, "a+") as fh:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+                        fixed.append("sync lock was stale (no live sync)")
+                    except OSError:
+                        fixed.append("a sync is running - lock left alone")
             except OSError:
                 pass
         elif msvcrt:
             try:
-                fh = open(lock, "r+")
-                try:
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    fixed.append("sync lock was stale (no live sync)")
-                except (OSError, IOError):
-                    fixed.append("a sync is running - lock left alone")
+                with open(lock, "r+") as fh:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        fixed.append("sync lock was stale (no live sync)")
+                    except (OSError, IOError):
+                        fixed.append("a sync is running - lock left alone")
             except OSError:
                 pass
     return fixed
@@ -2106,7 +2134,12 @@ def cmd_update(args):
         return _git_checkout_update(root, assume_yes)
 
     try:
-        tag = ("v" + want.lstrip("v")) if want else _latest_release_tag()
+        if want:
+            if not re.match(r"^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$", want):
+                raise ValueError("invalid release version '%s' (expected e.g. v2.1.24)" % want)
+            tag = "v" + want.lstrip("v")
+        else:
+            tag = _latest_release_tag()
         print("target release: %s (currently %s)" % (tag, __version__))
         script_blob = _fetch_bytes(
             "%s/%s/quickinstall.sh" % (_RAW, tag))
@@ -2269,7 +2302,7 @@ def cmd_ci(args):
         return 0
 
     app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    repo_root = os.path.dirname(app_dir)
+    repo_root = app_dir
     checks = []
 
     def check(name, fn):
@@ -2648,7 +2681,7 @@ def cmd_fix(args):
         mode = C.route_mode(cfg, route)
         mesh = route.get("direction") == "mesh"
         conflict = route.get("mesh_conflict") or \
-            C.setting(cfg, "mesh_conflict", "newest")
+            C.setting(cfg, "mesh_conflict", C.DEFAULT_MESH_CONFLICT)
         peers = {n: P.make(n, p) for n, p in SYNC.route_peers(cfg, route).items()} if mesh else {}
         for repo in repos:
             checked += 1

@@ -43,11 +43,43 @@ def ssh_git_env(cfg, base_env=None):
     return env
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip auth headers whenever a redirect crosses hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = (urllib.parse.urlsplit(req.full_url).netloc or "").lower()
+        new_host = (urllib.parse.urlsplit(new_req.full_url).netloc or "").lower()
+        if old_host != new_host:
+            for h in ("Authorization", "PRIVATE-TOKEN", "Private-Token"):
+                new_req.remove_header(h)
+                new_req.unredirected_hdrs.pop(h, None)
+                new_req.unredirected_hdrs.pop(h.title(), None)
+        return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _same_host(url, allowed_host):
+    if not allowed_host:
+        return True
+    u_host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    a_host = (urllib.parse.urlsplit(allowed_host).hostname or allowed_host or "").lower()
+    if not u_host or not a_host:
+        return False
+    return u_host == a_host or (a_host == "github.com" and u_host in ("api.github.com", "github.com"))
+
+
 def _http_raw(method, url, token=None, data=None, headers=None, timeout=TIMEOUT,
-              auth_style="token", max_bytes=26214400):
+              auth_style="token", max_bytes=26214400, allowed_host=None):
     """Fetch or upload raw bytes (release assets) with bounded memory."""
-    hdrs = dict(headers or {})
-    if token:
+    hdrs = {"User-Agent": "gitsync"}
+    if headers:
+        hdrs.update(headers)
+    if token and _same_host(url, allowed_host):
         if auth_style == "private-token":
             hdrs["PRIVATE-TOKEN"] = token
         elif auth_style == "bearer":
@@ -58,7 +90,9 @@ def _http_raw(method, url, token=None, data=None, headers=None, timeout=TIMEOUT,
     for k, v in hdrs.items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        opener = _SAFE_OPENER if urllib.request.urlopen is _ORIG_URLOPEN else None
+        cm = opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)
+        with cm as r:
             buf = r.read(max_bytes + 1)
             if len(buf) > max_bytes:
                 return 413, b""
@@ -270,7 +304,7 @@ def _http(method, url, token=None, payload=None, timeout=TIMEOUT,
     (status, body) — needed to read GitHub's token-expiry header.
     """
     data = json.dumps(payload).encode() if payload is not None else None
-    headers = {"Accept-Encoding": "gzip"}
+    headers = {"Accept-Encoding": "gzip", "User-Agent": "gitsync"}
     if token:
         if auth_style == "private-token":
             headers["PRIVATE-TOKEN"] = token
@@ -288,67 +322,93 @@ def _http(method, url, token=None, payload=None, timeout=TIMEOUT,
             or not parts.netloc):
         return _http_urllib(method, url, headers, data, timeout, want_headers)
 
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
-    headers["Connection"] = "keep-alive"
+    cur_url = url
+    cur_method = method
+    cur_data = data
+    cur_headers = dict(headers)
+    cur_headers["Connection"] = "keep-alive"
 
-    for attempt in range(3):
-        conn = None
-        for sock_try in range(2):
-            conn = _pool_get(parts.scheme, parts.netloc, timeout)
-            reused = getattr(conn, "sock", None) is not None
-            try:
-                conn.request(method, path, body=data, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                status = resp.status
-                hdrs = {k.lower(): v for k, v in resp.getheaders()}
-                if resp.will_close or hdrs.get("connection", "").lower() == "close":
-                    conn.close()
-                else:
-                    _pool_put(parts.scheme, parts.netloc, conn)
-                conn = None
-                break
-            except (http.client.RemoteDisconnected, BrokenPipeError,
-                    ConnectionResetError, http.client.BadStatusLine) as e:
+    for _redir in range(6):
+        parts = urllib.parse.urlsplit(cur_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return (None, "invalid redirect url", {}) if want_headers else (None, "invalid redirect url")
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+
+        status = None
+        parsed = ""
+        hdrs = {}
+        for attempt in range(3):
+            conn = None
+            for sock_try in range(2):
+                conn = _pool_get(parts.scheme, parts.netloc, timeout)
+                reused = getattr(conn, "sock", None) is not None
                 try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-                # a cached idle socket closed by the server is normal: reconnect
-                # once transparently on a fresh socket
-                if reused and sock_try == 0:
-                    continue
-                return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
-            except Exception as e:
-                if conn is not None:
+                    conn.request(cur_method, path, body=cur_data, headers=cur_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = resp.status
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    if resp.will_close or hdrs.get("connection", "").lower() == "close":
+                        conn.close()
+                    else:
+                        _pool_put(parts.scheme, parts.netloc, conn)
+                    conn = None
+                    break
+                except (http.client.RemoteDisconnected, BrokenPipeError,
+                        ConnectionResetError, http.client.BadStatusLine) as e:
                     try:
                         conn.close()
                     except Exception:
                         pass
-                return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
-        else:
-            return (None, "connection reset", {}) if want_headers else (None, "connection reset")
+                    conn = None
+                    # a cached idle socket closed by the server is normal: reconnect
+                    # once transparently on a fresh socket
+                    if reused and sock_try == 0:
+                        continue
+                    return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
+                except Exception as e:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    return (None, str(e)[:200], {}) if want_headers else (None, str(e)[:200])
+            else:
+                return (None, "connection reset", {}) if want_headers else (None, "connection reset")
 
-        parsed = _decode_http_body(raw, hdrs)
-        if 200 <= status < 300:
-            return (status, parsed, hdrs) if want_headers else (status, parsed)
-        if not raw:
-            parsed = ""
-        if status in (429, 500, 502, 503, 504) and attempt < 2:
-            wait = 2 ** attempt
-            try:
-                ra = hdrs.get("retry-after")
-                if ra:
-                    wait = min(float(ra), 30)
-            except (TypeError, ValueError):
-                pass
-            time.sleep(wait)
+            parsed = _decode_http_body(raw, hdrs)
+            if 200 <= status < 300:
+                return (status, parsed, hdrs) if want_headers else (status, parsed)
+            if not raw:
+                parsed = ""
+            if status in (429, 500, 502, 503, 504) and attempt < 2:
+                wait = 2 ** attempt
+                try:
+                    ra = hdrs.get("retry-after")
+                    if ra:
+                        wait = min(float(ra), 30)
+                except (TypeError, ValueError):
+                    pass
+                time.sleep(wait)
+                continue
+            break
+
+        if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+            next_url = urllib.parse.urljoin(cur_url, hdrs["location"])
+            next_parts = urllib.parse.urlsplit(next_url)
+            if (next_parts.netloc or "").lower() != (parts.netloc or "").lower():
+                cur_headers.pop("Authorization", None)
+                cur_headers.pop("PRIVATE-TOKEN", None)
+            if status in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                cur_method = "GET"
+                cur_data = None
+                cur_headers.pop("Content-Type", None)
+            cur_url = next_url
             continue
         return (status, parsed, hdrs) if want_headers else (status, parsed)
-    return (None, "request failed after retries", {}) if want_headers else (None, "request failed after retries")
+    return (None, "too many redirects", {}) if want_headers else (None, "too many redirects")
 
 
 # ---------------------------------------------------------------- GitHub
@@ -563,10 +623,11 @@ class GitHubPlatform:
         GHE was broken before: the API host was hardcoded, so a self-hosted
         instance could never be listed.
         """
-        host = self.url.replace("https://", "").replace("http://", "")
+        scheme = "http" if self.url.startswith("http://") else "https"
+        host = self.url.replace("https://", "").replace("http://", "").rstrip("/")
         if host == "github.com":
             return "https://api.github.com"
-        return "https://%s/api/v3" % host
+        return "%s://%s/api/v3" % (scheme, host)
 
     def _api(self, path, method="GET", payload=None, token=None):
         rc, out, hdrs = _http(method, self._api_base() + path,
@@ -752,7 +813,18 @@ class GitHubPlatform:
         """permanently delete a repository. Opt-in only (see sync.prune_repos):
         a sync never calls this unless the route names this target."""
         owner = self.owner or (self.user() or "")
-        rc, out = self._api("/repos/%s/%s" % (owner, repo["name"]), "DELETE")
+        qname = urllib.parse.quote(repo["name"], safe="")
+        if not self.token and self.auth == "gh":
+            tok = self._gh_token()
+            if tok:
+                rc, out = self._api("/repos/%s/%s" % (owner, qname), "DELETE", token=tok)
+                if rc in (204, 200):
+                    return True, ""
+                return False, _short_text(out if isinstance(out, str) else
+                                          (out or {}).get("message", ""))
+            rc, _o, err = self._gh(["api", "-X", "DELETE", "repos/%s/%s" % (owner, qname)])
+            return (True, "") if rc == 0 else (False, _short_text(err))
+        rc, out = self._api("/repos/%s/%s" % (owner, qname), "DELETE")
         if rc in (204, 200):
             return True, ""
         return False, _short_text(out if isinstance(out, str) else
@@ -898,7 +970,7 @@ class GitHubPlatform:
             })
         return rels
 
-    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token"):
+    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token", src_host=None):
         owner = self.owner or (self.user() or "")
         qname = urllib.parse.quote(repo["name"], safe="")
         tok = self._gh_token() if (self.auth == "gh" and not self.token) else self.token
@@ -924,7 +996,8 @@ class GitHubPlatform:
                 if asset.get("size", 0) > 25 * 1024 * 1024:
                     continue
                 rc_dl, data = _http_raw("GET", asset["url"], token=src_token,
-                                        auth_style=src_auth_style)
+                                        auth_style=src_auth_style,
+                                        allowed_host=src_host)
                 if rc_dl == 200 and data:
                     u = "%s?name=%s" % (up_url, urllib.parse.quote(asset["name"], safe=""))
                     _http_raw("POST", u, token=tok, data=data,
@@ -1089,6 +1162,8 @@ class GitLabPlatform:
             if len(out) < 100:
                 break
             page += 1
+            if page > 100:
+                break
         return repos
 
     def git_env(self):
@@ -1162,7 +1237,8 @@ class GitLabPlatform:
             if not name or b.get("allow_force_push"):
                 continue
             rc2, res = self._api(
-                "/projects/%s/protected_branches/%s" % (project, name),
+                "/projects/%s/protected_branches/%s"
+                % (project, urllib.parse.quote(name, safe="")),
                 "PATCH", {"allow_force_push": True})
             if rc2 in (200, 201):
                 notes.append("%s: force-push enabled on '%s'" % (self.name,
@@ -1263,8 +1339,8 @@ class GitLabPlatform:
         path = gitlab_path(name)
         # lookup by path under owner namespace
         if self.owner:
-            rc, out = self._api("/projects/%s%%2F%s"
-                                   % (self.owner, path))
+            rc, out = self._api("/projects/%s"
+                                % urllib.parse.quote("%s/%s" % (self.owner, path), safe=""))
             if isinstance(out, dict) and out.get("http_url_to_repo"):
                 return self._url_with_token(out["http_url_to_repo"])
         ns_id = self.ns_id
@@ -1484,6 +1560,8 @@ class ForgejoPlatform:
             if len(out) < 50:
                 break
             page += 1
+            if page > 100:
+                break
         return repos
 
     def repo_url(self, repo):
@@ -1507,8 +1585,9 @@ class ForgejoPlatform:
             body = {"enable_push": True,
                     "enable_push_whitelist": False,
                     "enable_force_push": True}
+            qbr = urllib.parse.quote(name, safe="")
             rc2, res = self._api(
-                "/repos/%s/%s/branch_protections/%s" % (owner, path, name),
+                "/repos/%s/%s/branch_protections/%s" % (owner, path, qbr),
                 "PATCH", body)
             if rc2 in (200, 201):
                 notes.append("%s: force-push enabled on '%s'" % (self.name,
@@ -1516,7 +1595,7 @@ class ForgejoPlatform:
             elif rc2 == 404:
                 # older Gitea had no PATCH: delete + recreate
                 self._api("/repos/%s/%s/branch_protections/%s"
-                          % (owner, path, name), "DELETE")
+                          % (owner, path, qbr), "DELETE")
                 rc3, res3 = self._api(
                     "/repos/%s/%s/branch_protections" % (owner, path),
                     "POST", {"branch_name": name, "enable_push": True,
@@ -1636,7 +1715,7 @@ class ForgejoPlatform:
             })
         return rels
 
-    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token"):
+    def ensure_release(self, repo, rel, src_token=None, src_auth_style="token", src_host=None):
         owner = self.owner or (self.user() or "")
         qname = urllib.parse.quote(repo["name"], safe="")
         tag = rel.get("tag_name") or ""
@@ -1660,7 +1739,8 @@ class ForgejoPlatform:
             if asset.get("size", 0) > 25 * 1024 * 1024:
                 continue
             rc_dl, data = _http_raw("GET", asset["url"], token=src_token,
-                                    auth_style=src_auth_style)
+                                    auth_style=src_auth_style,
+                                    allowed_host=src_host)
             if rc_dl == 200 and data:
                 boundary = "----gitsync-%d" % int(time.time() * 1000)
                 aname = os.path.basename(asset["name"]).replace('"', "_")
@@ -1892,8 +1972,10 @@ class LocalPlatform:
             raise RuntimeError("local platform has no path configured")
         os.makedirs(self.path, exist_ok=True)
         branch = (default_branch or "main").strip()
+        parts = self._repo_rel_dir({"name": name})
         if self.local_mode == "working":
-            dest = os.path.join(self.path, _fs_unique(name))
+            dest = self._contained(*parts, _fs_unique(name)) if parts else self._contained(_fs_unique(name))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
             if os.path.isdir(dest):
                 raise RuntimeError("folder already exists: %s" % dest)
             rc, _, err = run(["git", "init", "-b", branch, dest], timeout=30)
@@ -1909,7 +1991,8 @@ class LocalPlatform:
                 run(["git", "-C", dest, "-c", "user.name=gitsync", "-c", "user.email=gitsync@local",
                      "commit", "-m", "Initial commit"], timeout=15)
             return dest
-        dest = os.path.join(self.path, _fs_unique(name) + ".git")
+        dest = self._contained(*parts, _fs_unique(name) + ".git") if parts else self._contained(_fs_unique(name) + ".git")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(dest):
             raise RuntimeError("bare mirror already exists: %s" % dest)
         rc, _, err = run(["git", "init", "--bare", dest], timeout=30)
@@ -2044,7 +2127,11 @@ class BitbucketPlatform:
     def __init__(self, name, cfg):
         self.name = name
         self.cfg = cfg
-        self.url = (cfg.get("url") or "https://api.bitbucket.org").rstrip("/")
+        raw_url = (cfg.get("url") or "https://api.bitbucket.org").rstrip("/")
+        # Web URL https://bitbucket.org -> REST API host https://api.bitbucket.org
+        if raw_url.lower() in ("https://bitbucket.org", "http://bitbucket.org"):
+            raw_url = "https://api.bitbucket.org"
+        self.url = raw_url
         self.owner = cfg.get("owner") or ""      # workspace
         self.token = cfg.get("token") or _env_token(name, "BITBUCKET_TOKEN")
         self._cached_login = None

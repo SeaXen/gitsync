@@ -32,10 +32,10 @@
     var _pollTimer = null;
 
     var barControls =
-      '<button class="btn sm" id="plat-refresh-btn" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
-      '<button class="btn sm" id="plat-scopes-btn" type="button">' + G.I.shield + '<span>Token scopes</span></button>' +
+      '<button class="btn sm ghost" id="plat-refresh-btn" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
+      '<button class="btn sm ghost" id="plat-scopes-btn" type="button">' + G.I.shield + '<span>Token scopes</span></button>' +
       '<button class="btn sm" id="gh-login-btn" type="button">Sign in with GitHub</button>' +
-      '<button class="btn sm primary" id="add-btn" type="button">' + G.I.plus + '<span>Add platform</span></button>';
+      '<button class="btn sm" id="add-btn" type="button">' + G.I.plus + '<span>Add platform</span></button>';
 
     if (opts.actionsHost) {
       opts.actionsHost.innerHTML = barControls;
@@ -90,7 +90,12 @@
         }
         renderTable();
         clearTimeout(_pollTimer);
-        if (d.refreshing) _pollTimer = setTimeout(function () { load(false); }, 1800);
+        if (d.refreshing) {
+          _pollTimer = setTimeout(function () {
+            var tblCheck = document.getElementById("plats-table");
+            if (tblCheck && tblCheck.isConnected) load(false);
+          }, 1800);
+        }
         if (opts.onCount) opts.onCount(state.list.length);
       }).catch(function (e) {
         var tbl = document.getElementById("plats-table");
@@ -113,32 +118,33 @@
       var rows = state.list.map(function (r, idx) {
         var extra = r.path || r.url || "";
         var rateHtml = r.rate_limit
-          ? '<div class="muted u-fs12 u-mt2">Rate: ' + r.rate_limit.remaining + "/" + r.rate_limit.limit + "</div>"
+          ? '<div class="muted u-fs12 u-mt2">Rate: ' + r.rate_limit.remaining + "/" + r.rate_limit.limit +
+              (r.rate_limit.resets_in_mins !== undefined && r.rate_limit.resets_in_mins !== null
+                ? " · resets " + r.rate_limit.resets_in_mins + "m" : "") + "</div>"
           : "";
         var errHtml = (!r.ok && r.enabled && r.info)
           ? '<div class="list-row-err">' + G.esc(G.cleanError(r.info)) +
             ' <button type="button" class="linkbtn u-fs12" data-inspect="' + idx + '">Details</button></div>'
           : "";
         return "<tr>" +
-          '<td class="td-name"><div class="u-row6"><i class="dot ' + (!r.enabled ? "off" : r.ok ? "" : "bad") + '"></i>' +
-            "<strong>" + G.esc(r.name) + "</strong></div>" + errHtml + "</td>" +
+          '<td class="td-name"><strong>' + G.esc(r.name) + "</strong>" + errHtml + "</td>" +
           '<td><span class="mono muted nowrap">' + G.esc(r.type) + "</span></td>" +
           "<td>" + statusBadge(r) + "</td>" +
           "<td>" + G.tokenStateBadge(r.token_state) + rateHtml + "</td>" +
           '<td class="mono muted nowrap">' + (r.repo_count === null ? "—" : r.repo_count) + "</td>" +
           '<td class="mono muted td-url" title="' + G.esc(extra) + '">' + G.esc(extra) + "</td>" +
           '<td><div class="actions-nowrap">' +
-            (r.type === "github" ? '<button class="btn sm" type="button" data-act="gh-login" data-n="' + G.esc(r.name) + '">GitHub login</button>' : "") +
-            '<button class="btn sm" type="button" data-act="test" data-n="' + G.esc(r.name) + '" aria-label="Test ' + G.esc(r.name) + '">Test</button>' +
-            '<button class="btn sm" type="button" data-act="edit" data-n="' + G.esc(r.name) + '" aria-label="Edit ' + G.esc(r.name) + '">Edit</button>' +
-            '<button class="btn sm" type="button" data-act="toggle" data-n="' + G.esc(r.name) + '" aria-label="' + (r.enabled ? "Disable " : "Enable ") + G.esc(r.name) + '">' +
+            (r.type === "github" ? '<button class="btn sm ghost" type="button" data-act="gh-login" data-n="' + G.esc(r.name) + '">GitHub login</button>' : "") +
+            '<button class="btn sm ghost" type="button" data-act="test" data-n="' + G.esc(r.name) + '" aria-label="Test ' + G.esc(r.name) + '">Test</button>' +
+            '<button class="btn sm ghost" type="button" data-act="edit" data-n="' + G.esc(r.name) + '" aria-label="Edit ' + G.esc(r.name) + '">Edit</button>' +
+            '<button class="btn sm ghost" type="button" data-act="toggle" data-n="' + G.esc(r.name) + '" aria-label="' + (r.enabled ? "Disable " : "Enable ") + G.esc(r.name) + '">' +
               (r.enabled ? "Disable" : "Enable") + "</button>" +
             '<button class="btn sm danger" type="button" data-act="del" data-n="' + G.esc(r.name) + '" aria-label="Delete ' + G.esc(r.name) + '">Delete</button>' +
           "</div></td></tr>";
       }).join("");
       tbl.innerHTML =
         '<div class="table-wrap" tabindex="0" role="region" aria-label="Configured platforms">' +
-        '<table><thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Auth</th><th>Repos</th><th>URL / path</th><th>Actions</th>' +
+        '<table><thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Auth</th><th>Repos</th><th>URL / path</th><th class="th-actions">Actions</th>' +
         "</tr></thead><tbody>" + rows + "</tbody></table></div>";
       tbl.querySelectorAll("button[data-act]").forEach(function (b) {
         b.addEventListener("click", function () { act(b.dataset.act, b.dataset.n, b); });
@@ -163,12 +169,16 @@
         startGitHubLogin(name);
       } else if (a === "test") {
         G.toast("Testing " + name + "…");
-        G.api("POST", "/api/platforms/" + encodeURIComponent(name) + "/test")
-          .then(function (d) { G.toast(name + ": " + d.info, d.ok ? "ok" : "bad"); load(false); })
-          .catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        G.busy(btn, function () {
+          return G.api("POST", "/api/platforms/" + encodeURIComponent(name) + "/test")
+            .then(function (d) { G.toast(name + ": " + d.info, d.ok ? "ok" : "bad"); load(false); })
+            .catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        });
       } else if (a === "toggle") {
-        G.api("POST", "/api/platforms/" + encodeURIComponent(name) + "/toggle")
-          .then(function () { load(false); }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        G.busy(btn, function () {
+          return G.api("POST", "/api/platforms/" + encodeURIComponent(name) + "/toggle")
+            .then(function () { load(false); }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        });
       } else if (a === "edit") {
         state.editing = r; state.formType = r.type; state.showForm = true;
         renderForm();
@@ -364,7 +374,7 @@
         dlg.className = "gs-dialog";
         dlg.setAttribute("aria-labelledby", "gh-modal-title");
         dlg.innerHTML =
-          '<div class="modal-head"><h1 class="modal-title" id="gh-modal-title">GitHub browser login</h1></div>' +
+          '<div class="modal-head"><h2 class="modal-title" id="gh-modal-title">GitHub browser login</h2></div>' +
           '<div class="modal-body">' +
             '<p>Authorize <strong>gitsync</strong> using GitHub Device Flow:</p>' +
             '<div class="u-center u-my16">' +

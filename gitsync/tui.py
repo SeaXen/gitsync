@@ -285,12 +285,14 @@ def _refresh_platforms_inner():
 _log_cache = {"key": None, "lines": []}
 
 
-def read_log_tail(n=150):
+def read_log_tail(n=150, force=False):
     """last n log lines, cached by (mtime, size, n) and read from EOF.
 
     The Log tab and dashboard read this regularly; seeking backwards from EOF
     avoids reading and splitting the full 2 MB file into strings.
     """
+    if state.get("hold_tool_out") and not force:
+        return
     try:
         path = C.log_file()
         st = os.stat(path)
@@ -342,6 +344,7 @@ def run_sync(dry_run=False, force=False):
         flash("a sync is already running")
         return
     state["syncing"] = True
+    state["hold_tool_out"] = False
     label = "DRY RUN" if dry_run else "sync"
     state["sync_lines"] = ["--- %s started %s ---"
                            % (label, datetime.now().strftime("%H:%M:%S"))]
@@ -501,6 +504,7 @@ def _handle_resize(stdscr=None):
 
 def menu(stdscr, title, items, note=None):
     idx = 0
+    top = 0
     while True:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -508,14 +512,19 @@ def menu(stdscr, title, items, note=None):
                  curses.A_BOLD | curses.color_pair(1))
         if note:
             safe_add(stdscr, 1, 0, " %s" % note[:w - 2], curses.A_DIM)
+        rows = max(1, h - 4)
+        if idx < top:
+            top = idx
+        elif idx - top >= rows:
+            top = idx - rows + 1
         lbl_w = max(12, min(40, w - 16))     # adapt to narrow screens
-        for i, (label, right, _) in enumerate(items):
-            if 3 + i >= h - 1:
-                break
-            attr = curses.A_REVERSE if i == idx else 0
+        for i, (label, right, _) in enumerate(items[top:top + rows]):
+            attr = curses.A_REVERSE if (top + i) == idx else 0
             safe_add(stdscr, 3 + i, 0,
                      ("  %-*s %s" % (lbl_w, label[:lbl_w],
                                      right or ""))[:w - 1], attr)
+        if len(items) > rows:
+            safe_add(stdscr, 2, 0, (" %d-%d of %d " % (top + 1, min(top + rows, len(items)), len(items)))[:w - 1], curses.A_DIM)
         safe_add(stdscr, h - 1, 0,
                  " up/dn=move Enter=ok B=back ".center(w - 1)[:w - 1],
                  curses.A_REVERSE)
@@ -531,8 +540,9 @@ def menu(stdscr, title, items, note=None):
                 bstate = 0
             if items:
                 if bstate & curses.BUTTON1_CLICKED:
-                    if 3 <= my < min(h - 1, 3 + len(items)):
-                        idx = my - 3
+                    hit = top + (my - 3)
+                    if 3 <= my < 3 + rows and 0 <= hit < len(items):
+                        idx = hit
                 elif bstate & getattr(curses, "BUTTON4_PRESSED", 0):
                     idx = max(0, idx - 1)
                 elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
@@ -643,6 +653,7 @@ def _form(stdscr, title, fields, note=None):
     """
     vals = {f[0]: f[2] for f in fields}
     idx = 0
+    top = 0
     while True:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -650,16 +661,21 @@ def _form(stdscr, title, fields, note=None):
                  curses.A_BOLD | curses.color_pair(1))
         if note:
             safe_add(stdscr, 1, 0, " %s" % note[:w - 2], curses.A_DIM)
-        for i, (key, label, _v, opts) in enumerate(fields):
-            if 3 + i >= h - 2:
-                break
-            attr = curses.A_REVERSE if i == idx else 0
+        rows = max(1, h - 5)
+        if idx < top:
+            top = idx
+        elif idx - top >= rows:
+            top = idx - rows + 1
+        for i, (key, label, _v, opts) in enumerate(fields[top:top + rows]):
+            attr = curses.A_REVERSE if (top + i) == idx else 0
             shown = ("*" * len(str(vals[key]))) if opts.get("secret") \
                 else str(vals[key])
             hint = opts.get("hint") or ""
             safe_add(stdscr, 3 + i, 0,
                      ("  %-16s %-28s %s" % (label, shown[:28],
                                             hint))[:w - 1], attr)
+        if len(fields) > rows:
+            safe_add(stdscr, 2, 0, (" %d-%d of %d " % (top + 1, min(top + rows, len(fields)), len(fields)))[:w - 1], curses.A_DIM)
         modal_footer(stdscr, h, w,
                      " Enter=edit/cycle  up/dn=move  S=save  B=cancel ")
         commit_screen(stdscr)
@@ -1612,10 +1628,6 @@ def repos_screen(stdscr, source=None):
                   % (state.get("repo_src") or "?", len(state["repo_list"]),
                      n_sel)).center(w - 1)[:w - 1],
                  curses.A_BOLD | curses.color_pair(1))
-        if q:
-            safe_add(stdscr, 1, 0,
-                     (" filter: %s (%d match) "
-                      % (query, len(items)))[:w - 1], curses.A_DIM)
         rows = max(1, h - 4)
         # keep the cursor inside the window: the list used to scroll with
         # the arrows and the top row was the implicit, unmarked selection
@@ -1623,6 +1635,13 @@ def repos_screen(stdscr, source=None):
             top = cur
         elif cur - top >= rows:
             top = cur - rows + 1
+        meta_parts = []
+        if q:
+            meta_parts.append("filter: %s (%d match)" % (query, len(items)))
+        if len(items) > rows:
+            meta_parts.append("%d-%d of %d" % (top + 1, min(top + rows, len(items)), len(items)))
+        if meta_parts:
+            safe_add(stdscr, 1, 0, (" " + " | ".join(meta_parts) + " ")[:w - 1], curses.A_DIM)
         view = items[top:top + rows]
         name_w = max(26, min(60, w - 24))
         for i, (name, priv, fork, mirrored) in enumerate(view):
@@ -1638,12 +1657,6 @@ def repos_screen(stdscr, source=None):
             safe_add(stdscr, 2 + i, 0, line[:w - 1], attr)
         if not view:
             safe_add(stdscr, 2, 0, " (no matching repos)", curses.A_DIM)
-        if len(items) > rows:
-            safe_add(stdscr, 1, 0, (" %d-%d of %d " % (top + 1,
-                                                       min(top + rows,
-                                                           len(items)),
-                                                       len(items)))[:w - 1],
-                     curses.A_DIM)
         modal_footer(stdscr, h, w,
                      " space=select  a=all  n=none  /=filter  P=platform  "
                      "+=add-to-route  W=save  S=sync  T=push-to  B=back ")
@@ -1678,9 +1691,9 @@ def repos_screen(stdscr, source=None):
             cur = max(0, cur - rows)
         elif ch == curses.KEY_NPAGE:
             cur = min(max(0, len(items) - 1), cur + rows)
-        elif ch in (curses.KEY_END, ord("g"), ord("G")):
+        elif ch in (curses.KEY_END, ord("G")):
             cur = len(items) - 1 if items else 0
-        elif ch == curses.KEY_HOME:
+        elif ch in (curses.KEY_HOME, ord("g")):
             cur = 0
         elif ch == ord(" "):
             if items:
@@ -2175,7 +2188,7 @@ def draw(stdscr):
         Cc = G = Y = R = 0
     dim = curses.A_DIM
 
-    cfg = C.load_config()
+    cfg = _cached_config()
     is_paused = C.setting(cfg, "paused", False)
     title = (" gitsync %s [PAUSED] " if is_paused else " gitsync %s ") % __version__
     safe_add(stdscr, 0, 0,
@@ -2645,6 +2658,7 @@ def _run_route(name, dry_run=False):
         flash("a sync is already running")
         return
     state["syncing"] = True
+    state["hold_tool_out"] = False
     state["sync_lines"] = ["--- route '%s'%s started %s ---"
                            % (name, " (dry run)" if dry_run else "",
                               datetime.now().strftime("%H:%M:%S"))]
@@ -3456,6 +3470,7 @@ def _stars_copy(targets):
         finally:
             state["sync_lines"] = list(lines)
             state["log_tail"] = list(lines)
+            state["hold_tool_out"] = True
             state["sync_proc"] = None
             state["syncing"] = False
             state["dirty"] = True
@@ -3463,7 +3478,7 @@ def _stars_copy(targets):
 
 
 def draw_stars(stdscr, h, w, G, R, dim):
-    cfg = C.load_config()
+    cfg = _cached_config()
     live = [n for n, p in (cfg.get("platforms") or {}).items()
             if p.get("enabled", True)]
     if not STAR_STATE["src"]:
@@ -3743,7 +3758,10 @@ def draw_settings(stdscr, h, w, dim):
         body = ([("SYNC", curses.A_DIM | curses.A_BOLD)] + left +
                 [("", 0), ("SCHEDULE & PATHS", curses.A_DIM | curses.A_BOLD)] +
                 right)
-        _panel_rows(stdscr, h, w, 3, body, "SETTINGS & CONFIGURATION")
+        avail = max(1, h - 7)
+        s_off = max(0, min(state.get("scroll", 0), max(0, len(body) - avail)))
+        state["scroll"] = s_off
+        _panel_rows(stdscr, h, w, 3, body[s_off:], "SETTINGS & CONFIGURATION")
         if h - 2 > 3:
             safe_add(stdscr, h - 2, 1,
                      _truncate_ellipsis(hint, max(0, w - 2)), dim)
@@ -4133,7 +4151,7 @@ def draw_dashboard(stdscr, h, w, Cc, G, Y, R, dim):
         tail = "%d ok, %d fail" % (ok_n, fail_n)
         if skip_n:
             tail += ", %d skip" % skip_n
-        _panel_at(stdscr, row, 1, w - 2, 3, [
+        _panel_at(stdscr, row, 1, w - 2, 4, [
             ("[%s%s] %s  (%s)" % ("#" * filled, "-" * (bar_w - filled),
                                   pct, tail), curses.A_BOLD),
             ("current: %s   [X] cancel" % ((current or "...")[:w - 26]), Y),
@@ -4375,9 +4393,13 @@ def _wheel(delta):
         n = len(STAR_STATE["rows"])
         cur = STAR_STATE["scroll"]
         STAR_STATE["scroll"] = max(0, min(max(0, n - 1), cur + delta))
-    elif tab in (5, 6):
+    elif tab == 5:
+        n = len(_cached_last_records(40))
         cur = state.get("scroll", 0)
-        state["scroll"] = max(0, cur + delta)
+        state["scroll"] = max(0, min(max(0, n - 1), cur + delta))
+    elif tab == 6:
+        cur = state.get("scroll", 0)
+        state["scroll"] = max(0, min(30, cur + delta))
     else:
         n = len(state["sync_lines"] if state["syncing"]
                 else state["log_tail"])
@@ -4489,6 +4511,9 @@ def _run(stdscr):
                     if hit is not None:
                         state["tab"] = hit
                         state["scroll"] = 0
+                        state["log_scroll"] = 0
+                        state["plat_scroll"] = 0
+                        STAR_STATE["scroll"] = 0
             elif bstate & getattr(curses, "BUTTON4_PRESSED", 0):
                 _wheel(-3)
             elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
@@ -4605,9 +4630,9 @@ def _run(stdscr):
                 state["log_scroll"] = min(max_s, cur_s + 8)
             elif ch == curses.KEY_NPAGE:
                 state["log_scroll"] = max(0, cur_s - 8)
-            elif ch in (curses.KEY_HOME, ord("G")):
+            elif ch in (curses.KEY_HOME, ord("g")):
                 state["log_scroll"] = max_s
-            elif ch in (curses.KEY_END, ord("g")):
+            elif ch in (curses.KEY_END, ord("G")):
                 state["log_scroll"] = 0
             state["dirty"] = True
         elif state["tab"] == 5 and ch in (curses.KEY_UP, curses.KEY_DOWN,
@@ -4660,6 +4685,24 @@ def _run(stdscr):
             C.save_config(cfg)
             flash("Sync %s globally" % ("PAUSED" if new_p else "RESUMED"), 4)
             state["dirty"] = True
+        elif state["tab"] == 6 and ch in (curses.KEY_UP, curses.KEY_DOWN,
+                                          curses.KEY_PPAGE, curses.KEY_NPAGE,
+                                          curses.KEY_HOME, curses.KEY_END,
+                                          ord("k"), ord("j")):
+            cur_s = state.get("scroll", 0)
+            if ch in (curses.KEY_UP, ord("k")):
+                state["scroll"] = max(0, cur_s - 1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                state["scroll"] = min(30, cur_s + 1)
+            elif ch == curses.KEY_PPAGE:
+                state["scroll"] = max(0, cur_s - 6)
+            elif ch == curses.KEY_NPAGE:
+                state["scroll"] = min(30, cur_s + 6)
+            elif ch == curses.KEY_HOME:
+                state["scroll"] = 0
+            elif ch == curses.KEY_END:
+                state["scroll"] = 30
+            state["dirty"] = True
         elif ch in (ord("r"), ord("R")):
             if state["tab"] == 3 and STAR_STATE["src"]:
                 # re-read stars on the Stars tab; R used to only refresh
@@ -4668,7 +4711,11 @@ def _run(stdscr):
                 STAR_STATE["at"] = 0.0
                 _stars_load(STAR_STATE["src"])
             else:
+                state["hold_tool_out"] = False
+                read_log_tail(force=True)
                 threading.Thread(target=refresh_platforms,
+                                 daemon=True).start()
+                threading.Thread(target=refresh_health,
                                  daemon=True).start()
         elif ch in (ord("n"), ord("N")):
             notifications_screen(stdscr)
@@ -4755,6 +4802,7 @@ def _run_bg(title, cmd):
             # keep the tool's output on screen instead of snapping back to
             # the log tail the moment it finishes
             state["log_tail"] = list(state["sync_lines"])
+            state["hold_tool_out"] = True
             state["dirty"] = True
     threading.Thread(target=worker, daemon=True).start()
 

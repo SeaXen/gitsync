@@ -95,6 +95,11 @@
         '<div id="r-workbench" class="stack hide"></div>' +
         '<div id="r-browse-main" class="stack">' +
           '<section class="card">' +
+            '<div class="mobile-filters-toggle mb">' +
+              '<button type="button" class="btn sm" id="r-filters-toggle" aria-expanded="false" aria-controls="r-filters-body">' +
+                G.I.search + '<span>Filters &amp; sort</span></button>' +
+            '</div>' +
+            '<div id="r-filters-body" class="mobile-filters-body is-collapsed">' +
             '<div class="repo-toolbar">' +
               '<div class="u-min200">' + G.field("Platform", '<select id="r-plat" name="platform"></select>') + '</div>' +
               '<div class="grow u-min180">' + G.field("Search", '<input type="search" id="r-q" name="filter" autocomplete="off" placeholder="Search repositories">') + '</div>' +
@@ -107,17 +112,17 @@
               ])) + '</div>' +
               '<div class="field"><label>View</label>' +
                 '<div class="segmented" role="group" aria-label="List density">' +
-                  '<button type="button" id="r-view-comf"' + (state.compact ? "" : ' class="on"') + '>Comfortable</button>' +
-                  '<button type="button" id="r-view-comp"' + (state.compact ? ' class="on"' : "") + '>Compact</button>' +
+                  '<button type="button" id="r-view-comf" aria-pressed="' + (state.compact ? "false" : "true") + '"' + (state.compact ? "" : ' class="on"') + '>Comfortable</button>' +
+                  '<button type="button" id="r-view-comp" aria-pressed="' + (state.compact ? "true" : "false") + '"' + (state.compact ? ' class="on"' : "") + '>Compact</button>' +
                 '</div>' +
               '</div>' +
             '</div>' +
             '<div class="row toolbar-sep mb">' +
               '<div class="u-row8">' +
                 '<div class="filter-pills" role="group" aria-label="Mirror status filter">' +
-                  '<button type="button" class="pill-btn on" data-sf="all">All</button>' +
-                  '<button type="button" class="pill-btn" data-sf="mirrored">Mirrored</button>' +
-                  '<button type="button" class="pill-btn" data-sf="unmirrored">Not mirrored</button>' +
+                  '<button type="button" class="pill-btn on" data-sf="all" aria-pressed="true">All</button>' +
+                  '<button type="button" class="pill-btn" data-sf="mirrored" aria-pressed="false">Mirrored</button>' +
+                  '<button type="button" class="pill-btn" data-sf="unmirrored" aria-pressed="false">Not mirrored</button>' +
                 '</div>' +
                 '<label class="check"><input type="checkbox" id="r-forks" name="include_forks"> Include forks</label>' +
               '</div>' +
@@ -126,6 +131,7 @@
                 '<button class="btn sm" id="r-none" type="button">Clear</button>' +
                 '<button class="btn sm" id="r-refresh-list" type="button">' + G.I.refresh + '<span>Refresh</span></button>' +
               '</div>' +
+            '</div>' +
             '</div>' +
             '<div id="r-list" class="toolbar-sep">' + G.loading("Listing repositories…") + '</div>' +
           '</section>' +
@@ -165,9 +171,15 @@
 
       '<div id="r-live"></div>';
 
+    if (location.hash === "#compare") {
+      state.tab = "compare";
+      document.getElementById("r-pane-browse").classList.add("hide");
+      document.getElementById("r-pane-compare").classList.remove("hide");
+    }
     renderSubtabs();
     wireEvents();
     loadInitialData();
+    if (state.tab === "compare") autoCompare();
   }
 
   function renderSubtabs() {
@@ -176,6 +188,9 @@
       { id: "compare", label: "Compare & Cleanup", icon: "routes" }
     ], state.tab, function (id) {
       state.tab = id;
+      if (history.replaceState) {
+        history.replaceState(null, "", (location.pathname || "repos.html") + (id === "compare" ? "#compare" : ""));
+      }
       renderSubtabs();
       document.getElementById("r-pane-browse").classList.toggle("hide", id !== "browse");
       document.getElementById("r-pane-compare").classList.toggle("hide", id !== "compare");
@@ -184,6 +199,14 @@
   }
 
   function wireEvents() {
+    var ftBtn = document.getElementById("r-filters-toggle");
+    var ftBody = document.getElementById("r-filters-body");
+    if (ftBtn && ftBody) {
+      ftBtn.addEventListener("click", function () {
+        var collapsed = ftBody.classList.toggle("is-collapsed");
+        ftBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      });
+    }
     var qp = document.getElementById("r-quick-panel");
     var cp = document.getElementById("r-create-panel");
     document.getElementById("r-quick-toggle").addEventListener("click", function () {
@@ -305,7 +328,9 @@
       b.addEventListener("click", function () {
         state.statusFilter = b.getAttribute("data-sf");
         document.querySelectorAll("[data-sf]").forEach(function (x) {
-          x.classList.toggle("on", x === b);
+          var on = x === b;
+          x.classList.toggle("on", on);
+          x.setAttribute("aria-pressed", on ? "true" : "false");
         });
         renderList();
       });
@@ -317,7 +342,9 @@
       state.compact = compact;
       try { localStorage.setItem("gs:repo-view", compact ? "compact" : "comfortable"); } catch (e) {}
       comfBtn.classList.toggle("on", !compact);
+      comfBtn.setAttribute("aria-pressed", !compact ? "true" : "false");
       compBtn.classList.toggle("on", compact);
+      compBtn.setAttribute("aria-pressed", compact ? "true" : "false");
       renderList();
     }
     comfBtn.addEventListener("click", function () { setDensity(false); });
@@ -340,9 +367,11 @@
     document.getElementById("r-local").addEventListener("click", function () {
       var local = state.platforms.filter(function (p) { return p.type === "local" && p.enabled; })[0];
       if (!local) return G.toast("No local-folder platform configured", "warn");
-      doSync(local.name);
+      G.busy(this, function () { return doSync(local.name); });
     });
-    document.getElementById("r-save").addEventListener("click", saveSelection);
+    document.getElementById("r-save").addEventListener("click", function () {
+      G.busy(this, saveSelection);
+    });
 
     document.getElementById("r-cmp-again").addEventListener("click", function () { runCompare(this); });
     document.getElementById("r-verify-btn").addEventListener("click", function () { runVerify(this); });
@@ -415,7 +444,6 @@
     }).catch(function (e) {
       document.getElementById("r-list").innerHTML = G.errorBox(e);
     });
-    autoCompare();
   }
 
   function loadRepos(force) {
@@ -541,7 +569,7 @@
           '<div class="repo-row-actions">' +
             '<button type="button" class="btn sm" data-pause-one="' + G.esc(r.name) + '" data-paused="' + (r.paused ? "1" : "0") + '" title="' + (r.paused ? "Resume scheduled sync" : "Pause scheduled sync for this repo") + '">' +
               (r.paused ? "Resume" : "Pause") + "</button>" +
-            '<button type="button" class="btn sm" data-open-wb="' + G.esc(r.name) + '">' + G.I.code + (state.compact ? "" : "<span>Git</span>") + "</button>" +
+            '<button type="button" class="btn sm" data-open-wb="' + G.esc(r.name) + '" aria-label="Open Git workbench for ' + G.esc(r.name) + '">' + G.I.code + (state.compact ? "" : "<span>Git</span>") + "</button>" +
             zipBtn +
             '<button type="button" class="btn sm" data-sync-one="' + G.esc(r.name) + '">Sync</button>' +
           "</div>" +
@@ -628,9 +656,9 @@
   }
 
   function refreshWorkbench() {
-    if (!state.wb) return;
+    if (!state.wb) return Promise.resolve();
     var w = state.wb;
-    G.api("GET", "/api/repos/inspect?platform=" + encodeURIComponent(w.platform) +
+    return G.api("GET", "/api/repos/inspect?platform=" + encodeURIComponent(w.platform) +
       "&repo=" + encodeURIComponent(w.repo))
       .then(function (d) {
         if (!state.wb || state.wb.repo !== w.repo) return;
@@ -1147,7 +1175,13 @@
       "</section>" +
       '<section class="card danger-zone">' +
         '<div class="card-head"><h2 class="card-title">Danger zone — Delete repository</h2></div>' +
-        '<p class="muted u-fs125">Permanently deletes <strong>' + G.esc(w.repo) + '</strong> from the checked platform(s). Asks for typed confirmation before deleting anything.</p>' +
+        '<p class="muted u-fs125">Permanently deletes <strong>' + G.esc(w.repo) + '</strong> from the platform(s) checked below. Asks for typed confirmation before deleting anything.</p>' +
+        '<div class="field mb"><label>Delete from platforms</label><div class="check-group">' +
+          enabledPlats.map(function (p) {
+            return '<label class="check"><input type="checkbox" class="wb-del-p" value="' + G.esc(p.name) + '"' +
+              (p.name === w.platform ? " checked" : "") + "> " + G.esc(p.name) + "</label>";
+          }).join("") +
+        '</div></div>' +
         '<div class="card-foot">' +
           '<label class="check"><input type="checkbox" id="wb-del-hub"> Also remove local hub mirror cache</label>' +
           '<button class="btn sm danger" id="wb-del-btn" type="button">Delete repository…</button>' +
@@ -1191,7 +1225,8 @@
     });
 
     body.querySelector("#wb-del-btn").addEventListener("click", function () {
-      var targets = Array.prototype.slice.call(body.querySelectorAll(".wb-meta-p:checked")).map(function (c) { return c.value; });
+      var delBtn = this;
+      var targets = Array.prototype.slice.call(body.querySelectorAll(".wb-del-p:checked")).map(function (c) { return c.value; });
       var delHub = body.querySelector("#wb-del-hub").checked;
       if (!targets.length && !delHub) { G.toast("Check a platform or local hub cache first", "warn"); return; }
       G.modalConfirm({
@@ -1203,17 +1238,19 @@
         danger: true
       }).then(function (typed) {
         if (!typed) return;
-        G.api("POST", "/api/repos/delete", {
-          platform: w.platform, repo: w.repo, targets: targets, delete_hub: delHub
-        }).then(function (res) {
-          if (wbActionToast(res, "Repository deleted")) {
-            closeWorkbench();
-            loadRepos(true);
-          } else {
-            refreshWorkbench();
-            loadRepos(true);
-          }
-        }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        G.busy(delBtn, function () {
+          return G.api("POST", "/api/repos/delete", {
+            platform: w.platform, repo: w.repo, targets: targets, delete_hub: delHub
+          }).then(function (res) {
+            if (wbActionToast(res, "Repository deleted")) {
+              closeWorkbench();
+              loadRepos(true);
+            } else {
+              refreshWorkbench();
+              loadRepos(true);
+            }
+          }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+        });
       });
     });
   }
@@ -1282,25 +1319,37 @@
     body.querySelectorAll("[data-m]").forEach(function (b) {
       b.addEventListener("click", function () {
         var act = b.getAttribute("data-m");
-        G.busy(b, function () {
-          return G.api("POST", "/api/repos/maint", {
-            platform: w.platform, repo: w.repo, action: act
-          }).then(function (res) {
-            if (act === "fsck") {
-              showResult(res.output);
-              G.toast(res.ok ? "Integrity check passed" : "Integrity issues found", res.ok ? "ok" : "bad");
-            } else if (act === "gc") {
-              showResult("Before: " + res.before + "\nReclaimed: " + res.reclaimed);
-              G.toast("Reclaimed " + res.reclaimed, "ok");
-            } else if (act === "reclone") {
-              G.toast(res.message, "ok");
-              refreshWorkbench();
-            } else {
-              showResult(JSON.stringify(res.results || res, null, 2));
-              G.toast("LFS sync completed", "ok");
-            }
-          }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
-        });
+        var run = function () {
+          return G.busy(b, function () {
+            return G.api("POST", "/api/repos/maint", {
+              platform: w.platform, repo: w.repo, action: act
+            }).then(function (res) {
+              if (act === "fsck") {
+                showResult(res.output);
+                G.toast(res.ok ? "Integrity check passed" : "Integrity issues found", res.ok ? "ok" : "bad");
+              } else if (act === "gc") {
+                showResult("Before: " + res.before + "\nReclaimed: " + res.reclaimed);
+                G.toast("Reclaimed " + res.reclaimed, "ok");
+              } else if (act === "reclone") {
+                G.toast(res.message, "ok");
+                refreshWorkbench();
+              } else {
+                showResult(JSON.stringify(res.results || res, null, 2));
+                G.toast("LFS sync completed", "ok");
+              }
+            }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+          });
+        };
+        if (act === "reclone") {
+          G.modalConfirm({
+            title: "Reset local mirror cache?",
+            message: "Deletes the local hub mirror for '" + w.repo + "' and re-fetches it cleanly from " + w.platform + " on next sync.",
+            confirmText: "Reset cache",
+            danger: true
+          }).then(function (ok) { if (ok) run(); });
+        } else {
+          run();
+        }
       });
     });
 
@@ -1315,7 +1364,10 @@
           credentials: "same-origin",
           headers: { "X-Gitsync-Request": "1", "Content-Type": "application/octet-stream" },
           body: file
-        }).then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || r.statusText); return d; }); })
+        }).then(function (r) {
+          if (r.status === 401) { G.showLogin(); throw new Error("Session expired — please sign in again"); }
+          return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || r.statusText); return d; });
+        })
           .then(function (res) {
             G.toast("Imported " + res.refs + " ref(s) from bundle", "ok");
             refreshWorkbench();
@@ -1391,8 +1443,8 @@
 
   function saveSelection() {
     var names = selectedNames();
-    if (!names.length) return G.toast("Select repositories first", "warn");
-    G.api("POST", "/api/repos/selection-file", { platform: state.platform, repos: names })
+    if (!names.length) { G.toast("Select repositories first", "warn"); return Promise.resolve(); }
+    return G.api("POST", "/api/repos/selection-file", { platform: state.platform, repos: names })
       .then(function (d) {
         G.toast(names.length + " repositories attached to route(s): " + (d.routes || []).join(", "), "ok");
       }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
@@ -1558,7 +1610,7 @@
     dlg.setAttribute("aria-labelledby", "gs-res-title");
     dlg.innerHTML =
       '<div class="modal-head">' +
-        '<h1 class="modal-title" id="gs-res-title">Inspect &amp; resolve: ' + G.esc(repoName) + "</h1>" +
+        '<h2 class="modal-title" id="gs-res-title">Inspect &amp; resolve: ' + G.esc(repoName) + "</h2>" +
         '<button class="btn sm icon ghost" id="gs-res-x" type="button" aria-label="Close">' + G.I.x + "</button>" +
       "</div>" +
       '<div class="modal-body" id="gs-res-body">' +
@@ -1684,7 +1736,10 @@
     if (!allowed.length) {
       return '<p class="muted u-fs125 u-mt14">To delete extra target repositories during sync, select <strong>Full 1:1</strong> in <a href="settings.html">Settings</a> (or enable target cleanup in <a href="routes.html">Sync &amp; Routes</a>).</p>';
     }
-    var groups = Object.keys(extra).map(function (t) {
+    var allowedKeys = Object.keys(extra).filter(function (t) { return allowed.indexOf(t) !== -1; });
+    if (!allowedKeys.length) return "";
+    var totalAllowed = allowedKeys.reduce(function (a, t) { return a + extra[t].length; }, 0);
+    var groups = allowedKeys.map(function (t) {
       return '<div class="mt"><div class="row"><span><strong>' + G.esc(t) +
         "</strong> — " + extra[t].length + " extra</span>" +
         '<div class="actions"><button class="linkbtn u-fs12" data-pick="all" data-target="' + G.esc(t) + '">Select all</button>' +
@@ -1694,7 +1749,7 @@
         }).join("") + "</div></div>";
     }).join("");
     return '<div class="mt u-topline u-pt12">' + groups +
-      '<div class="row mt"><span><strong id="r-pick-n">0</strong> of ' + total + " selected · targets: " + G.esc(allowed.join(", ")) + "</span>" +
+      '<div class="row mt"><span><strong id="r-pick-n">0</strong> of ' + totalAllowed + " selected · targets: " + G.esc(allowed.join(", ")) + "</span>" +
       '<div class="actions"><button class="btn sm" id="r-pick-clear" type="button">Clear</button>' +
       '<button class="btn sm danger" id="r-prune" type="button" disabled>Delete selected…</button></div></div></div>';
   }
@@ -1779,8 +1834,10 @@
     G.watchJob(url, {
       onProgress: function (p) {
         if (p.total) {
-          document.getElementById("rl-pct").textContent = p.done + "/" + p.total;
-          document.getElementById("rl-fill").style.width = G.pct(p.done, p.total) + "%";
+          var pctEl = document.getElementById("rl-pct");
+          var fillEl = document.getElementById("rl-fill");
+          if (pctEl) pctEl.textContent = p.done + "/" + p.total;
+          if (fillEl) fillEl.style.width = G.pct(p.done, p.total) + "%";
         }
       },
       onLine: function (line, cls) {

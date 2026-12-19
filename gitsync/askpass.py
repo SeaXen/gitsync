@@ -6,8 +6,10 @@ them in the hub mirror's git config.
 """
 
 import os
+import re
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 
 def _cli_env(extra=None):
@@ -47,7 +49,7 @@ def _token_from_glab(host):
     return ""
 
 
-def _token_from_gh(_host):
+def _token_from_gh(host):
     """the gh CLI's token, so `auth: "gh"` works for private repos too.
 
     Nothing used to configure git credentials for that mode: the clone URL
@@ -55,8 +57,16 @@ def _token_from_gh(_host):
     with "could not read Username" unless the user happened to have run
     `gh auth setup-git` themselves.
     """
+    cmd = ["gh", "auth", "token"]
     try:
-        r = subprocess.run(["gh", "auth", "token"], capture_output=True,
+        parsed = urlparse(host or "")
+        hn = (parsed.hostname or "").lower()
+        if hn and hn != "github.com":
+            cmd += ["--hostname", hn]
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(cmd, capture_output=True,
                            text=True, timeout=20, env=_cli_env())
     except Exception:
         return ""
@@ -92,8 +102,10 @@ def main(argv=None):
     order = [provider] if provider in ("gh", "glab") else ["glab", "gh"]
     host = os.environ.get("GITLAB_HOST") or os.environ.get("GLAB_HOST") or "https://gitlab.com"
     for a in argv[1:]:
-        if a.startswith("http"):
-            host = a
+        m = re.search(r"https?://[^\s'\":]+(?::\d+)?", a)
+        if m:
+            host = m.group(0)
+            break
     for which in order:
         t = (_token_from_gh(host) if which == "gh" else _token_from_glab(host))
         if t:

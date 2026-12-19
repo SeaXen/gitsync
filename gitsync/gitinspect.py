@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import tempfile
 import time
 import urllib.parse
@@ -286,6 +287,45 @@ def list_tree(hub, ref="HEAD", subpath=""):
     return entries
 
 
+def _git_bytes_limited(hub, args, max_bytes, timeout=30):
+    """Run git and read at most max_bytes + 1 bytes from stdout without OOM."""
+    cmd = ["git", "-C", hub, "-c", "core.hooksPath=/dev/null"] + list(args)
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = p.stdout.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        truncated = len(raw) > max_bytes
+        if truncated:
+            raw = raw[:max_bytes]
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        try:
+            _, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            _, err = p.communicate()
+            return 124, raw, b"timeout", truncated
+        rc = 0 if truncated else p.returncode
+        return rc, raw, err or b"", truncated
+    finally:
+        if p.stdout:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+
+
 def read_blob(hub, ref, filepath, max_bytes=262144):
     """Read file contents at ref:filepath safely."""
     r = validate_ref(ref)
@@ -297,11 +337,10 @@ def read_blob(hub, ref, filepath, max_bytes=262144):
     if rc_sz != 0:
         raise RuntimeError(SYNC._redact(err_sz or "file not found"))
     size = int(sz_out.strip()) if sz_out.strip().isdigit() else 0
-    rc, raw, err = _git_bytes(hub, ["cat-file", "-p", spec], timeout=30)
+    rc, sample, err, truncated = _git_bytes_limited(hub, ["cat-file", "-p", spec], max_bytes, timeout=30)
     if rc != 0:
         raise RuntimeError(SYNC._redact(err.decode("utf-8", errors="replace") or "cannot read file"))
-    truncated = len(raw) > max_bytes
-    sample = raw[:max_bytes]
+    truncated = truncated or (size > max_bytes)
     is_bin = b"\x00" in sample[:8192]
     if is_bin:
         return {"path": rel, "ref": r, "size": size, "binary": True,
@@ -466,11 +505,22 @@ def fetch_sha_from_platform(hub, plat, repo_obj, sha_or_ref):
                             "%s:%s" % (ref, tmp_ref)], timeout=90, env=tenv)
     if rc != 0:
         # Some servers forbid fetching raw SHAs; fallback to heads/tags update
-        rc2, _, err2 = _git(hub, ["fetch", "--force", clean_url,
-                                  "refs/heads/*:refs/gitsync-tmp/%s/heads/*" % re.sub(r"[^A-Za-z0-9_.-]", "_", plat.name)],
+        safe_p = re.sub(r"[^A-Za-z0-9_.-]", "_", plat.name)
+        rc2, _, err2 = _git(hub, ["fetch", "--force", "--", clean_url,
+                                  "refs/heads/*:refs/gitsync-tmp/%s/heads/*" % safe_p],
                             timeout=90, env=tenv)
         if rc2 != 0:
             return False, SYNC._short_error(err2 or err)
+        # Resolve exact fetched ref or commit if available
+        rc3, _, _ = _git(hub, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"], timeout=10)
+        if rc3 == 0:
+            return True, ref
+        short_ref = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        cand = "refs/gitsync-tmp/%s/heads/%s" % (safe_p, short_ref)
+        rc4, _, _ = _git(hub, ["rev-parse", "--verify", "--quiet", cand], timeout=10)
+        if rc4 == 0:
+            return True, cand
+        return False, "fetched heads, but target ref '%s' was not found" % ref
     return True, tmp_ref
 
 
@@ -542,11 +592,22 @@ def hookless_git_env(base_env=None):
     return env
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def check_public_url(url, allow_private=False):
-    """Block private/loopback/link-local targets unless explicitly allowed."""
+    """Block git flag injection, ext:: helpers, and private/internal targets."""
+    raw = (url or "").strip()
+    if not raw or raw.startswith("-") or raw.lower().startswith("ext::"):
+        raise ValueError("invalid or unsafe repository URL")
+    parts = urllib.parse.urlsplit(raw)
+    scheme = (parts.scheme or "").lower()
     if allow_private:
+        if scheme and scheme not in ("http", "https", "ssh", "git", "file"):
+            raise ValueError("unsupported URL scheme '%s'" % scheme)
         return True
-    parts = urllib.parse.urlsplit((url or "").strip())
+    if scheme not in ("http", "https"):
+        raise ValueError("only http:// and https:// URLs are allowed unless allow_private is enabled")
     host = (parts.hostname or "").strip().lower()
     if not host:
         raise ValueError("URL is missing a hostname")
@@ -555,14 +616,16 @@ def check_public_url(url, allow_private=False):
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
-        return True
+        raise ValueError("could not resolve host '%s' (fail-closed SSRF guard)" % host)
     for info in infos:
         addr = info[4][0].split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+                or (ip.version == 4 and ip in _CGNAT_NET)):
             raise ValueError("private/internal address rejected for host '%s'" % host)
     return True
 
@@ -572,7 +635,7 @@ def list_remote_branches(url, env=None, allow_private=False):
     clean_url = (url or "").strip()
     check_public_url(clean_url, allow_private=allow_private)
     g_env = hookless_git_env(env)
-    rc, out, err = P.run(["git", "ls-remote", "--heads", "--symref", clean_url],
+    rc, out, err = P.run(["git", "ls-remote", "--heads", "--symref", "--", clean_url],
                          timeout=30, env=g_env)
     if rc != 0:
         raise RuntimeError(SYNC._redact(err or out or "cannot probe remote branches"))
@@ -609,6 +672,10 @@ def working_repair(repo_dir, remote_url=None, backup=True):
     if not url:
         raise RuntimeError("no origin remote URL found for repair")
     branch = st.get("branch") if st.get("branch") not in ("", "HEAD") else None
+    if branch and branch.startswith("-"):
+        branch = None
+    if url.startswith("-") or url.lower().startswith("ext::"):
+        raise ValueError("unsafe origin remote URL")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     bak_dir = "%s.bak.%s" % (repo_dir.rstrip("/\\"), stamp)
     if os.path.exists(bak_dir):
@@ -618,7 +685,7 @@ def working_repair(repo_dir, remote_url=None, backup=True):
     cmd = ["git", "clone", "--no-recurse-submodules", "-c", "core.hooksPath=/dev/null"]
     if branch:
         cmd += ["--branch", branch]
-    cmd += [url, repo_dir]
+    cmd += ["--", url, repo_dir]
     rc, out, err = P.run(cmd, timeout=P.GIT_TIMEOUT, env=g_env)
     if rc != 0:
         # Roll back atomically if the fresh clone fails

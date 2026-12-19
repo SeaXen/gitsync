@@ -611,28 +611,94 @@
     var diskPct = disk.pct;
     var diskCls = diskPct === null ? "muted" : (diskPct >= 95 ? "bad" : (diskPct >= 85 ? "warn" : ""));
     if (hubCard) {
+      var freeTxt = (d.disk_human && d.disk_human.free) ? (" · " + d.disk_human.free + " free") : "";
+      hubCard.classList.add("clickable");
+      hubCard.setAttribute("role", "button");
+      hubCard.setAttribute("tabindex", "0");
+      hubCard.title = "Inspect largest mirrors and disk safety floor";
       hubCard.innerHTML =
         '<div class="stat-k">Mirror hub</div>' +
         '<div class="stat-v">' + (disk.mirrors || 0) + ' <span class="muted u-fs13">mirrors</span></div>' +
         '<div class="stat-d"><span>' + G.esc((d.disk_human && d.disk_human.size) || "0B") +
           '</span> · <span class="' + diskCls + '">' +
-          G.esc(diskPct === null ? "—" : diskPct + "% disk used") + "</span></div>";
+          G.esc((diskPct === null ? "—" : diskPct + "% used") + freeTxt) + "</span></div>";
+      var openHubModal = function () {
+        var topM = d.top_mirrors || [];
+        var dlg = document.createElement("dialog");
+        dlg.className = "gs-dialog wide";
+        dlg.setAttribute("aria-labelledby", "hub-modal-t");
+        dlg.setAttribute("closedby", "any");
+        var floorNote = disk.min_free_gb ? ("Disk guard safety floor: " + disk.min_free_gb + " GB minimum free.") : "Disk guard safety floor: disabled (set in Settings).";
+        var bars = topM.length
+          ? G.barList(topM.map(function (m) {
+              return { label: m.name, value: m.bytes, right: m.human + " · " + m.age_days + "d ago" };
+            }))
+          : '<div class="muted">No local mirrors cached yet.</div>';
+        dlg.innerHTML =
+          '<div class="modal-head"><h2 class="modal-title" id="hub-modal-t">Mirror Hub Storage</h2>' +
+          '<button class="btn sm icon ghost" id="hub-m-x" type="button" aria-label="Close">' + G.I.x + "</button></div>" +
+          '<div class="modal-body">' +
+            '<div class="u-mb12"><strong>' + (disk.mirrors || 0) + " mirrors</strong> using <strong>" +
+              G.esc((d.disk_human && d.disk_human.size) || "0B") + "</strong>" +
+              (d.disk_human && d.disk_human.free ? " · " + G.esc(d.disk_human.free) + " free of " + G.esc(d.disk_human.total || "?") : "") +
+            "</div>" +
+            '<div class="muted u-fs12 u-mb12">' + G.esc(floorNote) + "</div>" +
+            '<p class="label">Largest cached mirrors</p>' + bars +
+          "</div>" +
+          '<div class="modal-foot"><a class="btn sm" href="tools.html">Open Storage &amp; GC</a>' +
+          '<button class="btn sm primary" id="hub-m-ok" type="button">Close</button></div>';
+        document.body.appendChild(dlg);
+        G.applyBarWidths(dlg);
+        dlg.querySelector("#hub-m-x").addEventListener("click", function () { dlg.close(); });
+        dlg.querySelector("#hub-m-ok").addEventListener("click", function () { dlg.close(); });
+        dlg.addEventListener("close", function () { dlg.remove(); });
+        dlg.showModal();
+      };
+      hubCard.onclick = openHubModal;
+      hubCard.onkeydown = function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openHubModal(); } };
     }
     if (tokCard) {
-      var badToks = (d.tokens || []).filter(function (t) {
+      var allToks = d.tokens || [];
+      var badToks = allToks.filter(function (t) {
         return t.level === "expired" || t.level === "critical" || t.level === "warning";
       });
       var tokCls = d.token_bad ? "bad" : (badToks.length ? "warn" : "ok");
       var tokDetail = d.token_summary || "checked";
+      var expSoon = allToks.filter(function (t) { return typeof t.days_left === "number"; })
+        .sort(function (a, b) { return a.days_left - b.days_left; });
       if (badToks.length) {
         tokDetail = badToks.length + " token" + (badToks.length === 1 ? " needs" : "s need") +
           " attention (" + badToks.map(function (t) { return t.platform || t.name; }).filter(Boolean).join(", ") + ")";
+      } else if (expSoon.length) {
+        tokDetail = expSoon[0].platform + ": " + expSoon[0].days_left + "d left";
       }
+      var warnLabel = badToks.length + (badToks.length === 1 ? " warning" : " warnings");
+      tokCard.classList.add("clickable");
+      tokCard.setAttribute("role", "button");
+      tokCard.setAttribute("tabindex", "0");
+      tokCard.title = "View per-platform token status & expiry";
       tokCard.innerHTML =
         '<div class="stat-k">Token health</div>' +
-        '<div class="stat-v ' + tokCls + '">' + (d.token_bad ? "Needs fix" : (badToks.length ? badToks.length + " warning" : "Healthy")) + "</div>" +
+        '<div class="stat-v ' + tokCls + '">' + (d.token_bad ? "Needs fix" : (badToks.length ? warnLabel : "Healthy")) + "</div>" +
         '<div class="stat-d"><span title="' + G.esc(tokDetail) + '">' +
           G.esc(tokDetail) + "</span></div>";
+      var openTokModal = function () {
+        var msg = allToks.length
+          ? allToks.map(function (t) {
+              var dl = typeof t.days_left === "number" ? (" (" + t.days_left + "d left)") : "";
+              return "• " + t.platform + " [" + (t.level || "ok") + "]" + dl + (t.note ? " — " + t.note : "");
+            }).join("\n")
+          : "All configured sites are healthy (no expiring tokens reported).";
+        G.modalConfirm({
+          title: "Token health & expiry",
+          message: msg,
+          confirmText: "Open Platforms",
+          cancelText: "Close",
+          danger: false
+        }).then(function (go) { if (go) location.href = "platforms.html"; });
+      };
+      tokCard.onclick = openTokModal;
+      tokCard.onkeydown = function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openTokModal(); } };
     }
   }
 
@@ -703,7 +769,7 @@
         var list = row ? row.nextElementSibling : null;
         if (!list) return;
         if (!list.hidden) {
-          list.hidden = true; btn.innerHTML = "<span>Browse</span>" + G.I.caretd; btn.setAttribute("aria-expanded", "false"); return;
+          list.hidden = true; btn.innerHTML = "<span>Browse</span>" + G.I.caretr; btn.setAttribute("aria-expanded", "false"); return;
         }
         if (list.dataset.loaded) {
           list.hidden = false; btn.innerHTML = "<span>Hide</span>" + G.I.caretd; btn.setAttribute("aria-expanded", "true"); return;
@@ -754,7 +820,7 @@
           "</div>" +
         "</div>" +
         '<div class="actions-nowrap">' +
-          '<button class="btn sm" data-r-dry="' + G.esc(r.name) + '" type="button">Dry run</button>' +
+          '<button class="btn sm ghost" data-r-dry="' + G.esc(r.name) + '" type="button">Dry run</button>' +
           '<button class="btn sm" data-r-run="' + G.esc(r.name) + '" type="button">' + G.I.play + '<span>Run</span></button>' +
         "</div></div>";
     }).join("");

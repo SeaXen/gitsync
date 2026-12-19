@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """GIT_ASKPASS helper for `auth: "glab"` GitLab platforms.
 
 git calls this with a prompt ("Username for 'https://gitlab.com': ") when it
@@ -9,17 +10,29 @@ Used only when a platform sets `"auth": "glab"`.
 """
 
 import os
+import re
 import subprocess
 import sys
+
+
+def _cli_env(host):
+    env = dict(os.environ)
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if not env.get("HOME"):
+        try:
+            import pwd
+            env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+        except Exception:
+            pass
+    env["GLAB_HOST"] = host
+    return env
 
 
 def _token(host):
     for args in (["auth", "status", "-t"], ["auth", "token"]):
         try:
             r = subprocess.run(["glab"] + args, capture_output=True,
-                               text=True, timeout=20,
-                               env={"GLAB_HOST": host,
-                                    "PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+                               text=True, timeout=20, env=_cli_env(host))
         except Exception:
             continue
         out = (r.stdout or "").strip()
@@ -34,10 +47,12 @@ def main(argv):
         # any non-empty user works; the token carries the identity
         print("oauth2")
         return
-    host = "https://gitlab.com"
-    for a in argv:
-        if a.startswith("http"):
-            host = a
+    host = os.environ.get("GLAB_HOST") or "https://gitlab.com"
+    for a in argv[1:]:
+        m = re.search(r"https?://[^\s'\":]+(?::\d+)?", a)
+        if m:
+            host = m.group(0)
+            break
     print(_token(host))
 
 

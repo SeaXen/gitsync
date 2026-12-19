@@ -73,32 +73,8 @@ def get_secret():
 
 
 def set_secret(value):
-    """write the shared secret atomically, 0600 from the moment it exists.
-
-    ``open(path, "w")`` then ``chmod`` leaves a window where the file has the
-    umask mode — world-readable on a default 022 umask. The mode is set at
-    creation (O_CREAT with 0600) and the name appears by os.replace, so no
-    reader ever sees a partial file either.
-    """
-    os.makedirs(C.CONFIG_DIR, exist_ok=True)
-    path = _secret_path()
-    tmp = path + ".tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(value.strip())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    """write the shared secret atomically, 0600 from the moment it exists."""
+    C.atomic_write_text(_secret_path(), value.strip(), mode=0o600)
 
 
 def rotate_secret():
@@ -152,11 +128,12 @@ def _platform_for(path_segment, cfg):
 
 
 def _verify(style, secret, headers, body):
-    """constant-time check of the platform's signature"""
+    """constant-time check of the platform's signature (case-insensitive headers)"""
     if not secret:
         return False, "no shared secret configured"
+    low = {str(k).lower(): v for k, v in (headers or {}).items()}
     if style == "hmac-sha256":
-        sig = headers.get("X-Hub-Signature-256") or ""
+        sig = low.get("x-hub-signature-256") or ""
         if not sig.startswith("sha256="):
             return False, "missing X-Hub-Signature-256"
         want = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
@@ -164,8 +141,8 @@ def _verify(style, secret, headers, body):
             return True, ""
         return False, "signature mismatch"
     # plain shared-token platforms (GitLab, Forgejo, Gitea)
-    got = (headers.get("X-Gitlab-Token") or headers.get("X-Gitea-Token")
-           or headers.get("X-Hub-Token") or "")
+    got = (low.get("x-gitlab-token") or low.get("x-gitea-token")
+           or low.get("x-hub-token") or "")
     if got and hmac.compare_digest(got, secret):
         return True, ""
     return False, "token mismatch"
@@ -173,6 +150,8 @@ def _verify(style, secret, headers, body):
 
 class _Deduper:
     """collapse bursts of events for the same repo"""
+
+    MAX_ENTRIES = 2048
 
     def __init__(self, window=DEDUPE_SECONDS):
         self.window = window
@@ -182,6 +161,11 @@ class _Deduper:
     def fresh(self, key):
         now = time.time()
         with self._lock:
+            if len(self._seen) >= self.MAX_ENTRIES:
+                cutoff = now - self.window
+                self._seen = {k: t for k, t in self._seen.items() if t >= cutoff}
+                if len(self._seen) >= self.MAX_ENTRIES:
+                    self._seen.clear()
             last = self._seen.get(key, 0)
             if now - last < self.window:
                 return False
@@ -215,7 +199,7 @@ def _app_dir():
 
 # ---------------------------------------------------------------- handler
 
-def make_handler(cfg, secret, bind_allow=None):
+def make_handler(initial_cfg, secret, bind_allow=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "gitsync-webhook"
         protocol_version = "HTTP/1.1"
@@ -236,7 +220,7 @@ def make_handler(cfg, secret, bind_allow=None):
                 pass
 
         def do_GET(self):
-            path = self.path.rstrip("/")
+            path = self.path.split("?", 1)[0].rstrip("/")
             if path in ("/healthz", "/health"):
                 self._reply(200, "ok\n")
                 return
@@ -265,12 +249,20 @@ def make_handler(cfg, secret, bind_allow=None):
                     self._reply(403, "forbidden\n")
                     return
 
-            seg = self.path.strip("/").split("/")
+            raw_path = self.path.split("?", 1)[0]
+            seg = raw_path.strip("/").split("/")
             if len(seg) < 2 or seg[0] != "hook":
                 self._reply(404, "use /hook/<platform-name>\n")
                 return
 
-            pname, pcfg = _platform_for(seg[1], cfg)
+            live_cfg = initial_cfg
+            pname, pcfg = _platform_for(seg[1], live_cfg)
+            if not pcfg:
+                # re-check disk config in case a platform was added while running
+                disk_cfg = C.load_config()
+                pname, pcfg = _platform_for(seg[1], disk_cfg)
+                if pcfg:
+                    live_cfg = disk_cfg
             if not pcfg:
                 self._reply(404, "unknown platform '%s'\n" % seg[1])
                 return
@@ -288,9 +280,12 @@ def make_handler(cfg, secret, bind_allow=None):
                 return
 
             try:
-                payload = json.loads(body.decode() or "{}")
-            except ValueError:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, ValueError):
                 self._reply(400, "invalid json\n")
+                return
+            if not isinstance(payload, dict):
+                self._reply(400, "invalid json payload\n")
                 return
 
             ev = _event(payload, self.headers.get("X-Gitlab-Event")
@@ -317,11 +312,13 @@ def make_handler(cfg, secret, bind_allow=None):
             # a mesh route is triggered by a push on ANY of its peers, not
             # only the one listed as its source. The config is re-read per
             # request so a route added while the receiver runs is picked up.
-            cfg = C.load_config()
-            routes = [r for r in C.routes(cfg)
-                      if r.get("source") == pname
-                      or (r.get("direction") == "mesh"
-                          and pname in (r.get("targets") or []))]
+            fresh_cfg = C.load_config()
+            route_cfg = fresh_cfg if C.routes(fresh_cfg) else live_cfg
+            routes = [r for r in C.routes(route_cfg)
+                      if r.get("enabled") is not False
+                      and (r.get("source") == pname
+                           or (r.get("direction") == "mesh"
+                               and pname in (r.get("targets") or [])))]
             if not routes:
                 log("no route uses '%s' as a source — nothing to do" % pname)
                 self._reply(200, "no route for %s\n" % pname)

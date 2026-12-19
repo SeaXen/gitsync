@@ -122,8 +122,13 @@ def star(plat, name):
             rc, _o = plat._api("/projects/%s/star" % pr["id"], "POST")
             return rc in (201, 200, 304)
         if ptype in ("forgejo", "gitea"):
-            rc, _o = plat._api("/repos/%s/star" % name, "PUT")
-            return rc in (204, 200, 304)
+            # Forgejo / Gitea REST API v1 stars via PUT /user/starred/{owner}/{repo}
+            rc, _o = plat._api("/user/starred/%s" % name, "PUT")
+            if rc in (204, 200, 304):
+                return True
+            # Fallback for older/custom forks exposing /repos/{owner}/{repo}/star
+            rc2, _o2 = plat._api("/repos/%s/star" % name, "PUT")
+            return rc2 in (204, 200, 304)
     except Exception:
         return False
     return False
@@ -187,18 +192,34 @@ def copy_stars(cfg, source_name, target_names, dry_run=False, only=None,
             continue
         tp = P.make(tname, tp_cfg)
         theirs = starred(tp)
-        if not theirs:
-            # a platform that cannot list stars may still accept one, so only
-            # give up when it also refuses the star call itself
-            say("  %s: cannot list its stars - trying direct matches" % tname)
-        have_names = {n.lower() for n, _u in theirs}
-        have_urls = {_norm_url(u) for _n, u in theirs if u}
+        already_names = {n.lower() for n, _u in theirs}
+        already_urls = {_norm_url(u) for _n, u in theirs if u}
+
+        # Existing repos on the target (not just already-starred ones) so
+        # cross-platform copies can actually star matching unstarred repos.
+        target_names_set = set(already_names)
+        target_urls_set = set(already_urls)
+        try:
+            for r in (tp.list_repos() or []):
+                rn = (r.get("full_name") or r.get("path_with_namespace")
+                      or r.get("name") or "").strip()
+                if rn:
+                    target_names_set.add(rn.lower())
+                for uk in ("clone_url", "http_url_to_repo", "html_url", "url"):
+                    if r.get(uk):
+                        target_urls_set.add(_norm_url(r[uk]))
+        except Exception:
+            if not theirs:
+                say("  %s: cannot list its repos or stars - trying direct matches" % tname)
 
         hit = miss = fail = already = 0
         for name, url in src:
             key = name.lower()
-            known = key in have_names
-            if not known and url and _norm_url(url) in have_urls:
+            if key in already_names or (url and _norm_url(url) in already_urls):
+                already += 1
+                continue
+            known = key in target_names_set
+            if not known and url and _norm_url(url) in target_urls_set:
                 known = True
             if not known:
                 # GitHub -> GitHub is the only exact-name case that is safe
@@ -211,10 +232,7 @@ def copy_stars(cfg, source_name, target_names, dry_run=False, only=None,
                 hit += 1
                 continue
             if star(tp, name):
-                if key in have_names:
-                    already += 1
-                else:
-                    hit += 1
+                hit += 1
             else:
                 fail += 1
                 say("    FAILED %s on %s" % (name, tname))

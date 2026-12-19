@@ -11,7 +11,7 @@
 (function () {
   "use strict";
   var KEY = "gitsync-theme";
-  var CHROME = { dark: "#0d1117", light: "#f6f8fa" };
+  var CHROME = { dark: "#0d1117", light: "#f3f5f8" };
 
   function read() {
     try {

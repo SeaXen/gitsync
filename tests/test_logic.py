@@ -3252,7 +3252,7 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(W._tool_argv("verify", {"route": "main"}),
                          (["verify", "--route", "main"], False))
         # the two actions the TUI had and the web page did not
-        self.assertEqual(W._tool_argv("update", {}), (["update"], True))
+        self.assertEqual(W._tool_argv("update", {}), (["update", "--yes"], True))
         self.assertEqual(W._tool_argv("uninstall", {}),
                          (["uninstall", "--yes"], True))
         self.assertEqual(W._tool_argv("fix", {"route": "main"}),
@@ -4044,7 +4044,7 @@ class TestTenOutOfTenFixes(unittest.TestCase):
         self.assertIn('data-theme="light"', css)
         self.assertIn("prefers-color-scheme: light", css)
         self.assertIn("touch-action:manipulation", css)
-        self.assertIn("modal-backdrop", css)
+        self.assertIn("gs-dialog", css)
         self.assertIn("font-variant-numeric:tabular-nums", css)
 
     def test_webui_app_modal_confirm_and_intl(self):
@@ -7400,6 +7400,150 @@ class TestAuditBugFixes(unittest.TestCase):
         src_tools = inspect.getsource(tui._tools_screen)
         self.assertIn("type 'uninstall'", src_tools)
         self.assertIn("Slack", [t for t, _ in tui.NOTIFY_CHANNELS])
+
+
+class AuditRegressionTests(unittest.TestCase):
+    def test_webhook_deduper_is_bounded(self):
+        from gitsync import webhooks as WH
+        d = WH._Deduper(window=60)
+        for i in range(WH._Deduper.MAX_ENTRIES + 25):
+            d.fresh("evt-%d" % i)
+        self.assertLessEqual(len(d._seen), WH._Deduper.MAX_ENTRIES)
+
+    def test_webhook_post_does_not_unbound_cfg_and_strips_query(self):
+        import io
+        from gitsync import webhooks as WH
+        cfg = {"platforms": {"gh": {"type": "github", "enabled": True}}, "routes": []}
+        cls = WH.make_handler(cfg, "secret-xyz")
+        h = object.__new__(cls)
+        h.client_address = ("127.0.0.1", 12345)
+        h.path = "/hook/gh?foo=1"
+        h.headers = {"Content-Length": "2", "X-Hub-Signature-256": "sha256=bad"}
+        h.rfile = io.BytesIO(b"{}")
+        sent = []
+        h._reply = lambda code, body: sent.append((code, body))
+        with patch.object(C, "load_config", return_value=cfg):
+            h.do_POST()
+        self.assertEqual(sent[0][0], 401)
+
+    def test_config_update_strict_refuses_overwrite_on_read_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = (C.CONFIG_DIR, C.CONFIG_FILE)
+            C.CONFIG_DIR = td
+            C.CONFIG_FILE = os.path.join(td, "config.json")
+            try:
+                with open(C.CONFIG_FILE, "w", encoding="utf-8") as f:
+                    f.write('{"platforms": {"keep": {"type": "local"}}}')
+                real_open = open
+
+                def boom(path, *a, **kw):
+                    mode = a[0] if a else kw.get("mode", "r")
+                    if path == C.CONFIG_FILE and "r" in mode:
+                        raise OSError("transient EIO")
+                    return real_open(path, *a, **kw)
+
+                with patch("builtins.open", side_effect=boom):
+                    with self.assertRaises(OSError):
+                        C.update(lambda c: c)
+                with real_open(C.CONFIG_FILE, "r", encoding="utf-8") as f:
+                    self.assertIn("keep", f.read())
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE = old
+
+    def test_history_stats_aggregates_outcomes_and_flaky(self):
+        recs = [
+            {"dry_run": False, "repos": 2, "failed": 0, "partial": 0, "blocked": False,
+             "elapsed_sec": 10.0, "pruned": 1, "per_route": {"main": {}}},
+            {"dry_run": False, "repos": 2, "failed": 1, "partial": 0, "blocked": False,
+             "elapsed_sec": 30.0, "failures": [{"route": "main", "repo": "demo"}]},
+            {"dry_run": False, "repos": 2, "failed": 1, "partial": 0, "blocked": False,
+             "elapsed_sec": 30.0, "failures": [{"route": "main", "repo": "demo"}]},
+            {"dry_run": False, "repos": 2, "failed": 0, "partial": 0, "blocked": False,
+             "elapsed_sec": 20.0, "per_route": {"main": {}}},
+            {"dry_run": True, "repos": 1, "failed": 1, "elapsed_sec": 999.0},
+        ]
+        st = W._history_stats(recs)
+        self.assertEqual(st["total_runs"], 4)
+        self.assertEqual(st["clean_runs"], 2)
+        self.assertEqual(st["failed_runs"], 2)
+        self.assertEqual(st["clean_streak"], 1)
+        self.assertEqual(st["total_pruned"], 1)
+        self.assertEqual(st["median_sec"], 25.0)
+        self.assertTrue(any(x["repo"] == "main/demo" for x in st["flaky_repos"]))
+
+    def test_gitinspect_check_public_url_blocks_flags_and_cgnat(self):
+        from gitsync import gitinspect as GI
+        for bad in ("-upload-pack=id", "ext::sh -c id", "http://100.64.0.1/a/b.git", "file:///etc/passwd"):
+            with self.assertRaises(ValueError, msg="should block %r" % (bad,)):
+                GI.check_public_url(bad)
+
+    def test_glab_askpass_has_shebang_and_cli_env(self):
+        from gitsync import glab_askpass as GA
+        path = GA.__file__
+        with open(path, "r", encoding="utf-8") as f:
+            self.assertTrue(f.readline().startswith("#!/usr/bin/env python3"))
+        env = GA._cli_env("gitlab.com")
+        self.assertIn("PATH", env)
+        self.assertEqual(env["GLAB_HOST"], "gitlab.com")
+
+    def test_web_hooks_readonly_and_diagnostic_bundle_redacted(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = (C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR)
+            C.CONFIG_DIR = td
+            C.CONFIG_FILE = os.path.join(td, "config.json")
+            C.DATA_DIR = os.path.join(td, "data")
+            C.MIRROR_DIR = os.path.join(C.DATA_DIR, "mirrors")
+            os.makedirs(C.MIRROR_DIR, exist_ok=True)
+            try:
+                C.save_config({
+                    "platforms": {"gh": {"type": "github", "enabled": True, "url": "https://github.com",
+                                         "token": "SUPERSECRETTOK123"}},
+                    "routes": [{"name": "main", "source": "gh", "targets": []}],
+                    "settings": {"notify": {"slack_webhook": "https://hooks.slack.com/SUPERSECRETWEBHOOK"}},
+                })
+                W._redactor().reload()
+
+                class FakeH:
+                    def __init__(self, body=None):
+                        self._b = body or {}
+                        self.resp = None
+
+                    def _body(self):
+                        return self._b
+
+                    def _json(self, obj, code=200):
+                        self.resp = (code, obj)
+
+                    def _send(self, code, data, ctype, extra=None):
+                        self.resp = (code, data)
+
+                # Setting a new hook must be rejected with 403
+                hh = FakeH({"hook_pre": "/bin/sh"})
+                W.h_settings_put(hh)
+                self.assertEqual(hh.resp[0], 403)
+
+                # Selection file cannot clobber config.json
+                fh = FakeH({"platform": "gh", "repos": ["demo"], "path": "../config.json"})
+                W.h_selection_file(fh)
+                self.assertEqual(fh.resp[0], 200)
+                self.assertIn(os.path.join(td, "selections"), fh.resp[1]["path"])
+                with open(C.CONFIG_FILE, encoding="utf-8") as cf:
+                    self.assertIn("SUPERSECRETTOK123", cf.read())
+
+                # Diagnostic bundle must be valid JSON and redact secrets
+                dh = FakeH()
+                with patch.object(W, "_compute_health", return_value={"ok": True}), \
+                     patch.object(W, "_cached_scheduler", return_value="ok"), \
+                     patch.object(W, "_cached_next_run", return_value="12:00"):
+                    W.h_diagnostic_bundle(dh)
+                self.assertEqual(dh.resp[0], 200)
+                raw = dh.resp[1].decode("utf-8")
+                self.assertNotIn("SUPERSECRETTOK123", raw)
+                self.assertNotIn("SUPERSECRETWEBHOOK", raw)
+                parsed = json.loads(raw)
+                self.assertIn("history_stats", parsed)
+            finally:
+                C.CONFIG_DIR, C.CONFIG_FILE, C.DATA_DIR, C.MIRROR_DIR = old
 
 
 if __name__ == '__main__':

@@ -403,7 +403,7 @@ def filter_refspecs(hub, ref_include=None, ref_exclude=None,
     return specs
 
 
-def _sync_lfs_target(hub, clean_push_url, tenv):
+def _sync_lfs_target(hub, clean_push_url, tenv, senv=None):
     """Push Git LFS objects to target when git-lfs is installed and repo uses LFS."""
     lfs, _subs = _mirror_extras(hub)
     if not lfs:
@@ -411,7 +411,7 @@ def _sync_lfs_target(hub, clean_push_url, tenv):
     rc_v, _, _ = P.run(["git", "lfs", "version"], timeout=15)
     if rc_v != 0:
         return None
-    P.run(["git", "lfs", "fetch", "--all"], cwd=hub, timeout=P.GIT_TIMEOUT)
+    P.run(["git", "lfs", "fetch", "--all"], cwd=hub, timeout=P.GIT_TIMEOUT, env=senv)
     rc, _, err = P.run(["git", "lfs", "push", "--all", clean_push_url],
                        cwd=hub, timeout=P.GIT_TIMEOUT, env=tenv)
     if rc != 0:
@@ -440,7 +440,7 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
         genv = askpass_env(src_user, src_token, base_env=genv)
 
     if os.path.isdir(hub):
-        P.run(["git", "remote", "set-url", "origin", clean_src_url], cwd=hub)
+        P.run(["git", "remote", "set-url", "origin", "--", clean_src_url], cwd=hub)
         _secure_hub_config(hub)
         rc, _, err = P.run(["git", "-c", "core.hooksPath=/dev/null",
                             "remote", "update", "--prune"], cwd=hub,
@@ -449,12 +449,12 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
             return "mirror-update-failed", _redact(err.strip())[:200], []
     else:
         rc, _, err = P.run(["git", "clone", "--mirror", "-c", "core.hooksPath=/dev/null",
-                            clean_src_url, hub],
+                            "--", clean_src_url, hub],
                             timeout=P.GIT_TIMEOUT, env=genv)
         if rc != 0:
             _rmtree(hub)
             return "clone-failed", _redact(err.strip())[:200], []
-        P.run(["git", "remote", "set-url", "origin", clean_src_url], cwd=hub)
+        P.run(["git", "remote", "set-url", "origin", "--", clean_src_url], cwd=hub)
         _secure_hub_config(hub)
 
     # LFS/submodule awareness: refs are synced either way, so this is a log
@@ -488,7 +488,7 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
     for tname, tplat in targets.items():
         err = _push_target(tname, tplat, repo, hub, mode,
                            refspecs=refspecs, relax=relax,
-                           sync_lfs=sync_lfs)
+                           sync_lfs=sync_lfs, senv=genv)
         if err:
             errors.append(err)
         else:
@@ -511,8 +511,13 @@ def sync_repo(repo, source, targets, mode, claimants=None, relax=False,
                 src_style = ("private-token" if source.ptype == "gitlab"
                              else "bearer" if source.ptype == "bitbucket"
                              else "token")
+                src_host = getattr(source, "url", None)
                 for rel in src_releases:
                     try:
+                        tplat.ensure_release(repo, rel, src_token=src_tok,
+                                             src_auth_style=src_style,
+                                             src_host=src_host)
+                    except TypeError:
                         tplat.ensure_release(repo, rel, src_token=src_tok,
                                              src_auth_style=src_style)
                     except Exception as e:
@@ -657,7 +662,7 @@ def _recover_default_branch(tname, tplat, repo, hub, clean_push_url, push_url,
 
 
 def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
-                 relax=False, sync_lfs=False):
+                 relax=False, sync_lfs=False, senv=None):
     """push the hub to one target. Returns None on success, else an error.
 
     refspecs pins exactly which refs travel (used by a mesh that is skipping
@@ -679,6 +684,8 @@ def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
         if rc0 == 0 and not refs.strip():
             return None
         clean_push_url, dst_user, dst_token = split_url_auth(push_url)
+        if clean_push_url.startswith("-") or clean_push_url.lower().startswith("ext::"):
+            return "%s: unsafe remote URL rejected" % tname
         cmd = push_args(mode, tplat.ptype, clean_push_url, refspecs)
         if not cmd:
             return None
@@ -729,7 +736,7 @@ def _push_target(tname, tplat, repo, hub, mode, refspecs=None,
                     P.run(["git", "-C", clean_push_url, "symbolic-ref",
                            "HEAD", head_ref.strip()], timeout=30)
         if sync_lfs and tplat.ptype != "local":
-            lfs_err = _sync_lfs_target(hub, clean_push_url, tenv)
+            lfs_err = _sync_lfs_target(hub, clean_push_url, tenv, senv=senv)
             if lfs_err:
                 log("    %s: %s" % (tname, lfs_err))
         return None
@@ -750,9 +757,11 @@ MESH_NS = "refs/gitsync-mesh"
 def _ls_remote_map(url, timeout=90, env=None):
     """{refname: sha} for one remote, or None when it cannot be reached"""
     clean_url, user, token = split_url_auth(url)
+    if clean_url.startswith("-") or clean_url.lower().startswith("ext::"):
+        return None
     if token or (env and "GIT_ASKPASS" in env):
         env = askpass_env(user, token, base_env=env)
-    rc, out, _ = P.run(["git", "ls-remote", clean_url], timeout=timeout, env=env)
+    rc, out, _ = P.run(["git", "ls-remote", "--", clean_url], timeout=timeout, env=env)
     if rc != 0:
         return None
     refs = {}
@@ -1414,10 +1423,10 @@ def _plan_repo(repo, source, targets, mode):
             behind += 1
             continue
         # every branch and tag is compared, even when HEAD agrees: a target
-        # can be level with HEAD and still be missing (or ahead on) a branch
-        missing = [r for r, sha in trefs.items()
+        # can be level with HEAD and still be missing (or behind on) a branch
+        missing = [r for r, sha in src_refs.items()
                    if r.startswith(("refs/heads/", "refs/tags/"))
-                   and src_refs.get(r) != sha]
+                   and trefs.get(r) != sha]
         if not missing:
             actions.append("%s: up to date" % tname)
         else:
@@ -1645,11 +1654,17 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
         import fcntl
     except ImportError:
         fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
     C.ensure_dirs()
-    lockf = open(os.path.join(C.DATA_DIR, "sync.lock"), "w")
+    lockf = open(os.path.join(C.DATA_DIR, "sync.lock"), "a+")
+    locked = False
     if fcntl:
         try:
             fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
         except OSError:
             try:
                 lockf.close()
@@ -1660,35 +1675,55 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                     "failures": [], "elapsed_sec": 0,
                     "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "routes": 0, "skipped": "locked"}
+    elif msvcrt:
+        try:
+            lockf.seek(0, os.SEEK_END)
+            if lockf.tell() == 0:
+                lockf.write(" ")
+                lockf.flush()
+            lockf.seek(0)
+            msvcrt.locking(lockf.fileno(), msvcrt.LK_NBLCK, 1)
+            locked = True
+        except (OSError, IOError):
+            try:
+                lockf.close()
+            except OSError:
+                pass
+            log("another gitsync run is already active — exiting")
+            return {"repos": 0, "ok": 0, "partial": 0, "failed": 0,
+                    "failures": [], "elapsed_sec": 0,
+                    "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "routes": 0, "skipped": "locked"}
+
+    def _finish_lock():
+        nonlocal locked
+        if locked:
+            if fcntl:
+                try:
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            elif msvcrt:
+                try:
+                    lockf.seek(0)
+                    msvcrt.locking(lockf.fileno(), msvcrt.LK_UNLCK, 1)
+                except (OSError, IOError):
+                    pass
+            locked = False
+        try:
+            lockf.close()
+        except OSError:
+            pass
 
     cfg = cfg or C.load_config()
     if not force and C.setting(cfg, "paused", False):
         if not quiet:
             log("sync is paused globally (run 'gitsync resume' or toggle in TUI)")
-        if fcntl:
-            try:
-                fcntl.flock(lockf, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            lockf.close()
-        except OSError:
-            pass
+        _finish_lock()
         return {"repos": 0, "ok": 0, "partial": 0, "failed": 0,
                 "failures": [], "elapsed_sec": 0,
                 "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "routes": 0, "skipped": "paused", "paused": True}
-
-    def _finish_lock():
-        if fcntl:
-            try:
-                fcntl.flock(lockf, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            lockf.close()
-        except OSError:
-            pass
 
     def _bail(reason, message):
         """stop before anything was touched, and record why.
@@ -1910,9 +1945,9 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                                                       mode)
                     status, detail, errors = verdict, "", actions
                 elif mesh:
-                    status, detail, errors = mesh_sync_repo(repo, peers,
-                                                           conflict,
-                                                           shared)
+                    status, detail, errors = mesh_sync_repo(
+                        repo, peers, conflict, shared,
+                        relax=bool(C.setting(cfg, "relax_protection", False)))
                 else:
                     ref_filters = {
                         "ref_include": route.get("ref_include"),
@@ -1993,9 +2028,15 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
                          "error": "; ".join(errors)[:200]})
 
         auto_prune = C.route_auto_prune(cfg, route)
-        if prune_repos or (not mesh and mode == "full" and auto_prune
-                           and C.prune_targets(cfg, route)):
-            _prune_route_repos(cfg, route, repos, dry_run, totals)
+        want_prune = prune_repos or (not mesh and mode == "full" and auto_prune
+                                     and C.prune_targets(cfg, route))
+        if want_prune:
+            if scheduled:
+                log("route '%s': repo deletion refused during scheduled sync — skipped" % rname)
+            elif only or only_map:
+                log("route '%s': repo deletion skipped during selective repo sync" % rname)
+            else:
+                _prune_route_repos(cfg, route, repos, dry_run, totals)
 
         # per-route counters: notifications and the UI both need to know
         # WHICH route failed, not just how many repos did
@@ -2046,15 +2087,7 @@ def run_sync(cfg=None, route_name=None, quiet=False, only=None,
             NT.notify_run(cfg, totals, routes=selected)
     except Exception as e:
         log("  notification failed: %s" % e)
-    if fcntl:
-        try:
-            fcntl.flock(lockf, fcntl.LOCK_UN)
-        except OSError:
-            pass
-    try:
-        lockf.close()
-    except OSError:
-        pass
+    _finish_lock()
     return totals
 
 
@@ -2189,8 +2222,8 @@ def _prune_route_repos(cfg, route, repos, dry_run, totals):
                 failed += 1
                 log("  FAILED to delete %s/%s: %s"
                     % (tname, it["name"], err))
-    totals["pruned"] = deleted
-    totals["prune_failed"] = failed
+    totals["pruned"] = totals.get("pruned", 0) + deleted
+    totals["prune_failed"] = totals.get("prune_failed", 0) + failed
     if failed:
         totals["failures"].append({"route": rname, "repo": "prune",
                                    "error": "%d repo(s) could not be deleted"
@@ -2209,11 +2242,7 @@ def _record(summary):
                 records = []
         records.append(summary)
         records = records[-200:]          # keep the last 200 runs
-        tmp = C.records_file() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(records, f, indent=2)
-        os.replace(tmp, C.records_file())
-        os.chmod(C.records_file(), 0o600)   # failure text can name a remote
+        C.atomic_write_text(C.records_file(), json.dumps(records, indent=2), mode=0o600)
         _RECORDS_CACHE["key"] = None
     except OSError:
         pass

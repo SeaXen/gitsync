@@ -18,6 +18,10 @@
         { id: "stars", label: "Starred Repos", icon: "stars" }
       ], curTab, function (id) {
         curTab = id;
+        try {
+          var urlMap = { routes: "routes.html", platforms: "platforms.html", stars: "stars.html" };
+          history.replaceState(null, "", urlMap[id] || "routes.html");
+        } catch (e) {}
         drawTabs();
         mountTab();
       });
@@ -47,7 +51,7 @@
     if (actionsHost) {
       actionsHost.innerHTML =
         '<span class="muted u-fs12" id="rt-sub">Loading…</span>' +
-        '<button class="btn sm primary" id="add-btn" type="button">' + G.I.plus + '<span>Add route</span></button>';
+        '<button class="btn sm" id="add-btn" type="button">' + G.I.plus + '<span>Add route</span></button>';
       host.innerHTML =
         '<div id="add-host"></div>' +
         '<div id="routes-host" class="stack">' + G.loading() + '</div>' +
@@ -130,15 +134,15 @@
         '<div class="bar">' +
           '<div class="u-row8"><span class="route-title">' + G.esc(r.name) + "</span>" + chips(r) + "</div>" +
           '<div class="actions u-row6">' +
-            '<button class="btn sm" type="button" data-a="dry" data-n="' + G.esc(r.name) + '">Dry run</button>' +
+            '<button class="btn sm ghost" type="button" data-a="dry" data-n="' + G.esc(r.name) + '">Dry run</button>' +
             '<button class="btn sm" type="button" data-a="run" data-n="' + G.esc(r.name) + '">' + G.I.play + '<span>Run</span></button>' +
-            '<button class="btn sm" type="button" data-a="manage" data-n="' + G.esc(r.name) + '">Targets</button>' +
-            '<button class="btn sm" type="button" data-a="edit" data-n="' + G.esc(r.name) + '">Edit</button>' +
+            '<button class="btn sm ghost" type="button" data-a="manage" data-n="' + G.esc(r.name) + '">Targets</button>' +
+            '<button class="btn sm ghost" type="button" data-a="edit" data-n="' + G.esc(r.name) + '">Edit</button>' +
             '<button class="btn sm danger" type="button" data-a="del" data-n="' + G.esc(r.name) + '">Delete</button>' +
           "</div>" +
         "</div>" +
         '<div class="route-meta-line">' + flow(r) +
-          '<span class="muted u-fs12">Next: ' + G.esc(r.next) +
+          '<span class="muted u-fs12">Next: ' + G.esc(String(r.next || "").replace(/\.0\s+h\b/, "h")) +
             (filters ? ' · <span class="mono">' + G.esc(filters) + "</span>" : "") + "</span>" +
         "</div>" +
         '<div class="panel-host" data-panel="' + G.esc(r.name) + '"></div>' +
@@ -243,8 +247,10 @@
           var t = b.dataset.t;
           var url = "/api/routes/" + encodeURIComponent(r.name) + "/" +
             (t === "" ? (r.enabled ? "pause" : "resume") : (r.paused_targets.indexOf(t) >= 0 ? "resume" : "pause"));
-          G.api("POST", url, t === "" ? {} : { targets: [t] })
-            .then(loadRoutes).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+          G.busy(b, function () {
+            return G.api("POST", url, t === "" ? {} : { targets: [t] })
+              .then(loadRoutes).catch(function (e) { G.toast(G.apiError(e), "bad"); });
+          });
         });
       });
     }
@@ -353,6 +359,10 @@
 
       panel.querySelector("#e-save").addEventListener("click", function () {
         var tgts = Array.prototype.slice.call(panel.querySelectorAll("input[name=e_targets]:checked")).map(function (c) { return c.value; });
+        if (livePlats.length && !tgts.length) {
+          G.toast("Keep at least one target checked", "warn");
+          return;
+        }
         var mv = panel.querySelector("#e-mode").value;
         var body = {
           workers: panel.querySelector("#e-workers").value,
@@ -459,7 +469,8 @@
       syncConflict();
       aHost.querySelector("#a-cancel").addEventListener("click", function () {
         state.showAdd = false; aHost.innerHTML = "";
-        host.querySelector("#add-btn").focus();
+        var ab = (actionsHost || host).querySelector("#add-btn");
+        if (ab) ab.focus();
       });
       aHost.querySelector("#a-save").addEventListener("click", function () { G.busy(this, saveAdd); });
     }
@@ -521,8 +532,10 @@
       G.watchJob("/api/sync/stream?job_id=" + encodeURIComponent(jobId), {
         onProgress: function (p) {
           if (p.total) {
-            lHost.querySelector("#live-pct").textContent = p.done + "/" + p.total + " (" + G.pct(p.done, p.total) + "%)";
-            lHost.querySelector("#live-fill").style.width = G.pct(p.done, p.total) + "%";
+            var pctEl = lHost.querySelector("#live-pct");
+            var fillEl = lHost.querySelector("#live-fill");
+            if (pctEl) pctEl.textContent = p.done + "/" + p.total + " (" + G.pct(p.done, p.total) + "%)";
+            if (fillEl) fillEl.style.width = G.pct(p.done, p.total) + "%";
           }
         },
         onLine: function (line, cls) {

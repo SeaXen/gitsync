@@ -4,6 +4,51 @@ All notable changes to gitsync are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.25] - 2026-12-19
+
+### Security, Reliability & Python 3.8 Compatibility
+- **Webhook receiver & askpass (`webhooks.py`, `askpass.py`, `glab_askpass.py`)**:
+  Fixed `UnboundLocalError` on `cfg` in webhook `do_POST`, stripped query strings,
+  lowercased HMAC header lookups, bounded `_Deduper` to 2,048 entries, wrote
+  secrets atomically with mode `0600`, filtered disabled routes, added
+  `glab_askpass.py` shebang and host-aware env handling, and extracted hosts
+  properly in `askpass.py`.
+- **Config, sync & git safety (`config.py`, `sync.py`, `gitinspect.py`, `platforms.py`, `notify.py`, `stars.py`, `__main__.py`)**:
+  Added `load_config(strict=True)` so `config.update()` never overwrites config
+  on transient read errors; kept omitted secrets on import; removed silent TLS
+  downgrade in SMTP; enforced `--`, flag/`ext::`/CGNAT checks, and bounded blob
+  reads in `gitinspect.py` (using Python 3.8-compatible slicing instead of
+  `removeprefix`); added same-host redirect protection, URL quoting, pagination
+  caps, and Bitbucket API host mapping in `platforms.py`; blocked `auto_prune`
+  on scheduled/filtered runs, fixed dry-run planning, added Windows `msvcrt`
+  locking, and wrote `records.json` atomically (`0600`).
+- **Web API hardening & diagnostics (`web.py`)**: Fixed IPv6 Host/Origin parsing,
+  PBKDF2 timing leak, SSE `line_offset` stall after 20k lines, `os.killpg`
+  cancel, and `POST /api/logout`; expanded redaction to all notification/web
+  tokens; confined `selection-file` strictly to `CONFIG_DIR/selections/`; made
+  sync hooks read-only from the Web UI (`403` on changes); added `_history_stats`
+  analytics, `min_free_gb`/`top_mirrors` health fields, and redacted
+  `GET /api/diagnostic-bundle`.
+
+### Web UI, Accessibility & TUI Polish
+- **New UX & analytics (`webui/`)**: Added `Ctrl+K` / `Jump…` command palette,
+  outcome-colored History duration bar chart and 4-card analytics strip
+  (success rate, clean streak, median/p95 duration, issues & pruned), clickable
+  Mirror Hub storage modal and Token Health expiry modal, rate-limit reset
+  countdown, login password/token visibility toggle, and `Copy diagnostic`.
+- **Design, responsive & WCAG 2 AA polish**: Fixed full-height sticky sidebar
+  (`.side-inner`), opaque matte top bar, crisp Light Mode borders, aligned 2-col
+  Maintenance grid, mobile stacked History cards, collapsible mobile Repos
+  filters, `0px` overflow at 375px, roving subtab keyboard nav, and accessible
+  contrast across all 9 pages in light and dark themes (0 axe-core violations).
+- **Bug fixes (`repos.js`, `settings.js`, `routes.js`, `platforms.js`, `log.js`, `stars.js`, `tui.py`)**:
+  Made Compare tab lazy-loaded, separated Danger Zone delete checkboxes, added
+  confirmation dialogs and unsaved-change warnings, fixed `#s-relax` dirty
+  tracking and `saveNotify` error handling, and fixed TUI sync cancel panel
+  height (`4`), tool-output preservation (`hold_tool_out`), inverted `g`/`G`,
+  scrolling in `menu()`/`_form()`/narrow Settings, mouse tab scroll resets, and
+  `repos_screen` row-1 collision.
+
 ## [2.1.24] - 2026-12-03
 
 ### Startup, API & TUI Performance + Web UI Polish

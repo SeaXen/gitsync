@@ -4,6 +4,7 @@
 
   function render(host) {
     var state = { source: "", platforms: [], stars: [], q: "" };
+    var reqSeq = 0;
 
     host.innerHTML =
       '<section class="card">' +
@@ -27,7 +28,7 @@
       "</section>";
 
     G.api("GET", "/api/platforms?probe=0").then(function (d) {
-      state.platforms = (d.platforms || []).filter(function (p) { return p.enabled; });
+      state.platforms = (d.platforms || []).filter(function (p) { return p.enabled && p.type !== "local"; });
       var sel = host.querySelector("#s-src");
       sel.innerHTML = state.platforms.map(function (p) {
         return '<option value="' + G.esc(p.name) + '">' + G.esc(p.name) + " (" + G.esc(p.type) + ")</option>";
@@ -75,11 +76,14 @@
         return;
       }
       listEl.innerHTML = G.loading("Reading stars…");
+      var mySeq = ++reqSeq;
       G.api("GET", "/api/stars?platform=" + encodeURIComponent(state.source) + (force ? "&refresh=1" : ""))
         .then(function (d) {
+          if (mySeq !== reqSeq) return;
           state.stars = d.stars || [];
           renderStars();
         }).catch(function (e) {
+          if (mySeq !== reqSeq) return;
           listEl.innerHTML = G.errorBox(e);
           copyCard.classList.add("hide");
         });

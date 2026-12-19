@@ -20,9 +20,27 @@
         { id: "security", label: "Security & Access", icon: "shield" },
         { id: "maintenance", label: "Maintenance", icon: "tools" }
       ], curTab, function (id) {
-        curTab = id;
-        drawTabs();
-        mountTab();
+        if (id === curTab) return;
+        var dirty = document.getElementById("settings-dirty");
+        var switchTab = function () {
+          curTab = id;
+          if (history.replaceState) {
+            var hash = id === "general" ? "" : "#" + id;
+            history.replaceState(null, "", (location.pathname || "settings.html") + hash);
+          }
+          drawTabs();
+          mountTab();
+        };
+        if (curTab === "general" && dirty && !dirty.classList.contains("hide")) {
+          G.modalConfirm({
+            title: "Discard unsaved changes?",
+            message: "You have unsaved changes in General & Schedule. Switch tabs and discard them?",
+            confirmText: "Discard",
+            danger: true
+          }).then(function (ok) { if (ok) switchTab(); });
+          return;
+        }
+        switchTab();
       });
     }
 
@@ -125,15 +143,15 @@
           f("Trusted proxies", '<input type="text" id="s-proxies" name="trusted_proxies" spellcheck="false" placeholder="10.0.0.0/8, 192.168.0.0/16" value="' +
             G.esc((S.trusted_proxies || []).join(", ")) + '">', "CIDRs trusted when running behind a reverse proxy") +
           '<div class="form-section-title">Hooks &amp; route scope</div>' +
-          f("Before sync command", '<input type="text" id="s-hookpre" spellcheck="false" placeholder="/path/to/pre-sync" value="' +
-            G.esc((S.hooks && S.hooks.pre) || "") + '">', "Runs before sync (no shell); non-zero exit aborts") +
-          f("After sync command", '<input type="text" id="s-hookpost" spellcheck="false" placeholder="/path/to/post-sync" value="' +
-            G.esc((S.hooks && S.hooks.post) || "") + '">', "Runs after sync with GITSYNC_OK / FAILED / ELAPSED") +
+          f("Before sync command", '<input type="text" id="s-hookpre" spellcheck="false" readonly placeholder="Configured in config.json" value="' +
+            G.esc((S.hooks && S.hooks.pre) || "") + '">', "Read-only in Web UI for security — edit config.json or use CLI") +
+          f("After sync command", '<input type="text" id="s-hookpost" spellcheck="false" readonly placeholder="Configured in config.json" value="' +
+            G.esc((S.hooks && S.hooks.post) || "") + '">', "Read-only in Web UI for security — runs with GITSYNC_OK / FAILED / ELAPSED") +
           '<div class="field"><label>Scope &amp; route control</label><div class="check-group">' +
             '<label class="check"><input type="checkbox" id="s-apply-routes"' + (routes.length ? " checked" : "") + "> Apply these settings to all existing routes</label>" +
             '<label class="check"><input type="checkbox" id="s-forks" name="include_forks"' + (S.include_forks ? " checked" : "") + "> Mirror forked repositories (include forks)</label>" +
             '<label class="check danger-check"><input type="checkbox" id="s-relax" name="relax_protection"' + (S.relax_protection ? " checked" : "") + "> Allow force-push over branch protection</label>" +
-          '</div>' + (overrides.length ? '<div class="hint warn">Overridden in route: ' + G.esc(overrides.join(", ")) + " (saving with Apply replaces those)</div>" : "") + "</div>";
+          '</div>' + (overrides.length ? '<div class="inline-warn">Overridden in route: ' + G.esc(overrides.join(", ")) + " (saving with Apply replaces those)</div>" : "") + "</div>";
 
         var cleanSched = String(S.scheduler || "—").replace(/,\s*next\s+.*$/i, "").replace(/\btimer:\s*/i, "").trim();
         host.querySelector("#sched-status").textContent = "Timer: " + cleanSched +
@@ -147,14 +165,17 @@
         var dirtyPill = host.querySelector("#settings-dirty");
         function setDirty() { if (dirtyPill) dirtyPill.classList.remove("hide"); }
         formEl.dataset.prevMode = curModeVal;
+        formEl.dataset.otherDirty = "";
         if (!formEl.dataset.wired) {
           formEl.dataset.wired = "1";
           formEl.addEventListener("change", function (e) {
             if (e && e.target && (e.target.id === "s-relax" || e.target.id === "s-mode")) return;
+            formEl.dataset.otherDirty = "1";
             setDirty();
           });
           formEl.addEventListener("input", function (e) {
             if (e && e.target && e.target.id === "s-relax") return;
+            formEl.dataset.otherDirty = "1";
             setDirty();
           });
         }
@@ -164,6 +185,7 @@
           modeEl.addEventListener("change", function () {
             if (this.value !== "full_prune") {
               formEl.dataset.prevMode = this.value;
+              formEl.dataset.otherDirty = "1";
               setDirty();
               return;
             }
@@ -175,7 +197,7 @@
               confirmText: "Enable Full 1:1",
               danger: true
             }).then(function (ok) {
-              if (ok) { formEl.dataset.prevMode = "full_prune"; setDirty(); }
+              if (ok) { formEl.dataset.prevMode = "full_prune"; formEl.dataset.otherDirty = "1"; setDirty(); }
               else self.value = fallback;
             });
           });
@@ -186,7 +208,7 @@
           relaxEl.addEventListener("change", function () {
             if (!this.checked) {
               if (S && S.relax_protection) setDirty();
-              else if (dirtyPill) dirtyPill.classList.add("hide");
+              else if (!formEl.dataset.otherDirty && dirtyPill) dirtyPill.classList.add("hide");
               return;
             }
             var self = this;
@@ -227,10 +249,11 @@
         theme: host.querySelector("#s-theme").value,
         trusted_proxies: host.querySelector("#s-proxies").value,
         relax_protection: host.querySelector("#s-relax").checked,
-        min_free_gb: host.querySelector("#s-minfree").value,
-        hook_pre: host.querySelector("#s-hookpre").value.trim(),
-        hook_post: host.querySelector("#s-hookpost").value.trim()
+        min_free_gb: host.querySelector("#s-minfree").value
       };
+      var hp = host.querySelector("#s-hookpre"), hq = host.querySelector("#s-hookpost");
+      if (hp && hp.value.trim() !== ((S.hooks && S.hooks.pre) || "").trim()) body.hook_pre = hp.value.trim();
+      if (hq && hq.value.trim() !== ((S.hooks && S.hooks.post) || "").trim()) body.hook_post = hq.value.trim();
       return G.api("PUT", "/api/settings", body).then(function () {
         if (schedChanged) {
           return G.api("POST", "/api/scheduler/install", { schedule: newSched });
@@ -400,6 +423,10 @@
             });
           });
         });
+      }).catch(function (e) {
+        var st = host.querySelector("#n-state");
+        if (st) { st.textContent = "· Failed to load: " + G.apiError(e); st.className = "u-fs12 bad"; }
+        G.toast(G.apiError(e), "bad");
       });
     }
 
@@ -492,9 +519,28 @@
       host.querySelector("#pw-disable").addEventListener("click", function () { disablePassword(host); });
       host.querySelector("#sessions-refresh").addEventListener("click", function () { G.busy(this, function () { return loadSessions(host); }); });
       host.querySelector("#sessions-revoke-all").addEventListener("click", signOutEverywhere);
-      host.querySelector("#wh-rotate").addEventListener("click", function () { wh(host, "rotate"); });
-      host.querySelector("#wh-install").addEventListener("click", function () { wh(host, "install"); });
-      host.querySelector("#wh-stop").addEventListener("click", function () { wh(host, "stop"); });
+      host.querySelector("#wh-rotate").addEventListener("click", function () {
+        var btn = this;
+        G.modalConfirm({
+          title: "Rotate webhook secret?",
+          message: "Existing forge webhooks using the old secret will fail verification until updated.",
+          confirmText: "Rotate secret",
+          danger: true
+        }).then(function (ok) { if (ok) G.busy(btn, function () { return wh(host, "rotate"); }); });
+      });
+      host.querySelector("#wh-install").addEventListener("click", function () {
+        var btn = this;
+        G.busy(btn, function () { return wh(host, "install"); });
+      });
+      host.querySelector("#wh-stop").addEventListener("click", function () {
+        var btn = this;
+        G.modalConfirm({
+          title: "Stop webhook receiver?",
+          message: "Incoming push webhooks will not trigger syncs until the service is started again.",
+          confirmText: "Stop receiver",
+          danger: true
+        }).then(function (ok) { if (ok) G.busy(btn, function () { return wh(host, "stop"); }); });
+      });
 
       G.api("GET", "/api/settings").then(function (d) {
         var auth = (d.settings || {}).auth || {};
@@ -581,14 +627,14 @@
     }
 
     function wh(host, action) {
-      G.api("POST", "/api/webhooks", { action: action }).then(function (d) {
+      return G.api("POST", "/api/webhooks", { action: action }).then(function (d) {
         G.toast(d.note || d.status || action, d.ok ? "ok" : "warn");
-        loadWebhooks(host);
+        return loadWebhooks(host);
       }).catch(function (e) { G.toast(G.apiError(e), "bad"); });
     }
 
     function loadWebhooks(host) {
-      G.api("GET", "/api/webhooks").then(function (d) {
+      return G.api("GET", "/api/webhooks").then(function (d) {
         var eps = (d.endpoints || []).map(function (e) {
           return "<div>http://&lt;this-host&gt;:" + (d.port || 8791) + G.esc(e.path) +
             ' <span class="muted">(' + G.esc(e.type) + ")</span></div>";
@@ -600,7 +646,11 @@
             " · Service: " + (d.active ? '<span class="ok">live</span>' : '<span class="muted">stopped</span>') +
             (eps ? '<div class="mt">' + eps + "</div>" : "");
         }
-      }).catch(function () {});
+      }).catch(function (e) {
+        var ws = host.querySelector("#wh-status");
+        if (ws) ws.textContent = "Failed to load webhook status: " + G.apiError(e);
+        G.toast(G.apiError(e), "bad");
+      });
     }
 
     function loadScopes(host) {
@@ -636,8 +686,10 @@
   }
 
   G.mount("settings", function (main) {
-    var tab = location.hash === "#scopes" ? "security"
-      : (location.hash === "#notifications" ? "notifications" : "general");
+    var h = location.hash;
+    var tab = (h === "#scopes" || h === "#security") ? "security"
+      : (h === "#notifications" ? "notifications"
+      : (h === "#maintenance" ? "maintenance" : "general"));
     renderWorkspace(main, tab);
   });
   G.mount("tools", function (main) { renderWorkspace(main, "maintenance"); });
